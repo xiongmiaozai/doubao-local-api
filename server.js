@@ -1,0 +1,683 @@
+'use strict';
+
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawn, execFile } = require('node:child_process');
+
+const PORT = Number.parseInt(process.env.PORT || '8787', 10);
+const HOST = process.env.HOST || '127.0.0.1';
+const ENV_API_KEY = process.env.DOUBAO_LOCAL_API_KEY || '';
+const NO_BROWSER = process.env.NO_BROWSER === '1';
+const DEFAULT_MODEL = process.env.DOUBAO_MODEL || '';
+const DEFAULT_EFFORT = process.env.DOUBAO_EFFORT || '';
+const PERMISSION_MODE = process.env.DOUBAO_PERMISSION_MODE || 'ask_risky';
+const TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_TIMEOUT_MS || '600000', 10);
+const DEFAULT_CWD = path.resolve(process.env.DOUBAO_WORKDIR || process.cwd());
+const DATA_DIR = path.join(__dirname, 'data');
+const KEYS_FILE = path.join(DATA_DIR, 'keys.json');
+const LEGACY_KEY_FILE = path.join(DATA_DIR, 'api-key.txt');
+const INDEX_FILE = path.join(__dirname, 'public', 'index.html');
+
+// Multiple API keys live in one local file. "active" is the one the console
+// uses for quick tests; every enabled key is accepted by /v1/*.
+let keyStore = { keys: [], activeId: '' };
+
+function makeKeyEntry(key, label) {
+  return {
+    id: `kid_${crypto.randomBytes(8).toString('hex')}`,
+    key,
+    label: typeof label === 'string' ? label.trim().slice(0, 80) : '',
+    createdAt: new Date().toISOString(),
+    enabled: true,
+  };
+}
+
+function normalizeKeyEntry(raw) {
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : `kid_${crypto.randomBytes(8).toString('hex')}`,
+    key: String(raw.key || ''),
+    label: typeof raw.label === 'string' ? raw.label.slice(0, 80) : '',
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+    enabled: raw.enabled !== false,
+  };
+}
+
+function publicKeyEntry(entry) {
+  return { ...entry };
+}
+
+function saveKeyStore() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(KEYS_FILE, JSON.stringify(keyStore, null, 2), { encoding: 'utf8', mode: 0o600 });
+}
+
+function loadKeyStore() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (fs.existsSync(KEYS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8'));
+      if (parsed && Array.isArray(parsed.keys)) {
+        keyStore = {
+          keys: parsed.keys.filter((k) => k && typeof k.key === 'string' && k.key).map(normalizeKeyEntry),
+          activeId: typeof parsed.activeId === 'string' ? parsed.activeId : '',
+        };
+      }
+    }
+    // One-time migration from the old single-key file.
+    if (fs.existsSync(LEGACY_KEY_FILE)) {
+      const legacy = fs.readFileSync(LEGACY_KEY_FILE, 'utf8').trim();
+      if (legacy && !keyStore.keys.some((k) => k.key === legacy)) {
+        const entry = makeKeyEntry(legacy, '迁移密钥');
+        keyStore.keys.push(entry);
+        if (!keyStore.activeId) keyStore.activeId = entry.id;
+        saveKeyStore();
+      }
+      try { fs.rmSync(LEGACY_KEY_FILE, { force: true }); } catch { /* keep going */ }
+    }
+    if (!keyStore.activeId && keyStore.keys.length) keyStore.activeId = keyStore.keys[0].id;
+  } catch (error) {
+    console.error(`读取密钥存储失败：${error.message}`);
+    keyStore = { keys: [], activeId: '' };
+  }
+}
+
+loadKeyStore();
+
+function validKeys() {
+  const list = keyStore.keys.filter((k) => k.enabled).map((k) => k.key);
+  if (ENV_API_KEY) list.push(ENV_API_KEY);
+  return list;
+}
+
+function activeKey() {
+  const active = keyStore.keys.find((k) => k.id === keyStore.activeId && k.enabled);
+  return active ? active.key : '';
+}
+
+function currentApiKey() {
+  return ENV_API_KEY || activeKey() || '';
+}
+
+function apiKeySource() {
+  if (ENV_API_KEY) return 'env';
+  if (keyStore.keys.length) return 'file';
+  return 'none';
+}
+
+// Serialize CLI invocations: the account generally has one active CLI instance.
+let queue = Promise.resolve();
+function enqueue(task) {
+  const run = queue.then(task, task);
+  queue = run.catch(() => {});
+  return run;
+}
+
+function resolveCli() {
+  const override = process.env.DOUBAO_CLI;
+  if (override) return { command: override, prefixArgs: [], shell: false };
+  if (process.platform !== 'win32') return { command: 'doubao', prefixArgs: [], shell: false };
+
+  // npm global installs put a .cmd shim in %APPDATA%\npm. Spawning node with
+  // the launcher directly avoids cmd.exe quoting problems.
+  const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const launcher = path.join(base, 'npm', 'node_modules', '@bytedance', 'doubao-cli', 'scripts', 'run.cjs');
+  if (fs.existsSync(launcher)) return { command: process.execPath, prefixArgs: [launcher], shell: false };
+  return { command: 'doubao.cmd', prefixArgs: [], shell: true };
+}
+
+const CLI = resolveCli();
+
+function jsonLine(line) {
+  const cleaned = line.trim().replace(/^\[cli-chat\]\s*/, '');
+  if (!cleaned.startsWith('{')) return null;
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+}
+
+function collectJsonObjects(raw) {
+  const found = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const obj = jsonLine(line);
+    if (obj && typeof obj === 'object') found.push(obj);
+  }
+  return found;
+}
+
+function resultFrame(raw) {
+  const objs = collectJsonObjects(raw);
+  for (let i = objs.length - 1; i >= 0; i -= 1) {
+    if (objs[i].type === 'result') return objs[i];
+  }
+  return null;
+}
+
+function textFrom(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(textFrom).filter(Boolean).join('\n');
+  if (!value || typeof value !== 'object') return '';
+  for (const key of ['result', 'content', 'text', 'answer', 'output']) {
+    if (key in value) {
+      const text = textFrom(value[key]);
+      if (text) return text;
+    }
+  }
+  if (typeof value.message === 'object' && value.message !== null) return textFrom(value.message);
+  return '';
+}
+
+function authorized(req) {
+  const keys = validKeys();
+  if (!keys.length) return true;
+  const header = req.headers.authorization || '';
+  const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const provided = bearer || req.headers['x-api-key'] || '';
+  return keys.includes(provided);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) {
+        reject(Object.assign(new Error('请求体过大（上限 2 MiB）'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(Object.assign(new Error('请求体不是合法 JSON'), { status: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function messagesToPrompt(messages) {
+  if (typeof messages === 'string') return messages;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    throw Object.assign(new Error('messages 不能为空'), { status: 400 });
+  }
+  return messages.map((message) => {
+    const role = message.role || 'user';
+    let content = message.content;
+    if (Array.isArray(content)) {
+      content = content
+        .filter((part) => part && (part.type === 'text' || typeof part.text === 'string'))
+        .map((part) => part.text || '')
+        .join('\n');
+    }
+    if (typeof content !== 'string') content = String(content ?? '');
+    const label = role === 'system' ? 'System' : role === 'assistant' ? 'Assistant' : 'User';
+    return `${label}: ${content}`;
+  }).join('\n\n');
+}
+
+function buildArgs({ cwd, format, model, effort, sessionId }) {
+  const args = ['-C', cwd, '-p', '-', '--output-format', format];
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
+  if (PERMISSION_MODE) args.push('--permission-mode', PERMISSION_MODE);
+  if (sessionId) args.push('--resume', sessionId);
+  return args;
+}
+
+function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
+  return new Promise((resolve, reject) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'doubao-local-api-'));
+    const promptFile = path.join(tempDir, 'prompt.txt');
+    let fd;
+    try {
+      fs.writeFileSync(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
+      fd = fs.openSync(promptFile, 'r');
+    } catch (error) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      return reject(error);
+    }
+
+    const args = [...CLI.prefixArgs, ...buildArgs({ cwd, format, model, effort, sessionId })];
+    const child = spawn(CLI.command, args, {
+      cwd,
+      stdio: [fd, 'pipe', 'pipe'],
+      shell: CLI.shell,
+      env: process.env,
+    });
+    fs.closeSync(fd);
+
+    let stdout = '';
+    let stderr = '';
+    let timer = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    };
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve(value);
+    };
+
+    timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 3000).unref();
+      finish(Object.assign(new Error(`豆包 CLI 超时（${TIMEOUT_MS} ms）`), { status: 504 }));
+    }, TIMEOUT_MS);
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+      if (!onLine) return;
+      const parts = stdout.split(/\r?\n/);
+      stdout = parts.pop();
+      for (const part of parts) {
+        const obj = jsonLine(part);
+        if (obj) onLine(obj);
+      }
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', (error) => finish(Object.assign(error, { status: 502 })));
+    child.on('close', (code) => {
+      if (onLine && stdout.trim()) {
+        const obj = jsonLine(stdout);
+        if (obj) onLine(obj);
+      }
+      if (code !== 0) {
+        const detail = stderr.trim().slice(-2000) || stdout.trim().slice(-2000);
+        return finish(Object.assign(new Error(`豆包 CLI 退出码 ${code}${detail ? `：${detail}` : ''}`), { status: 502 }));
+      }
+      finish(null, { stdout, stderr });
+    });
+  });
+}
+
+function sendJson(res, status, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(payload);
+}
+
+function sendError(res, error) {
+  const status = error.status && error.status >= 400 && error.status < 600 ? error.status : 500;
+  sendJson(res, status, {
+    error: { message: error.message || '内部错误', type: 'doubao_local_api_error' },
+  });
+}
+
+function validateCwd(value) {
+  const cwd = path.resolve(value || DEFAULT_CWD);
+  try {
+    if (!fs.statSync(cwd).isDirectory()) throw new Error('not a directory');
+  } catch {
+    throw Object.assign(new Error(`工作目录不存在或不是目录：${cwd}`), { status: 400 });
+  }
+  return cwd;
+}
+
+function completionId() {
+  return `chatcmpl-${crypto.randomUUID()}`;
+}
+
+async function handleCompletion(req, res, body) {
+  const cwd = validateCwd(body.doubao_cwd || req.headers['x-doubao-cwd']);
+  const prompt = messagesToPrompt(body.messages);
+  const model = body.model && body.model !== 'auto' ? body.model : DEFAULT_MODEL;
+  const effort = body.doubao_effort || DEFAULT_EFFORT;
+  const sessionId = body.doubao_session_id || req.headers['x-doubao-session-id'] || '';
+
+  if (body.stream === true) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+    });
+    const id = completionId();
+    const created = Math.floor(Date.now() / 1000);
+    const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    send({
+      id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+      choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
+    });
+
+    let streamed = '';
+    let finalText = '';
+    let session = sessionId;
+    try {
+      const output = await enqueue(() => runCli({
+        cwd, prompt, format: 'stream-json', model, effort, sessionId,
+        onLine: (obj) => {
+          if (obj.type === 'stream_event' && obj.event && obj.event.type === 'content_block_delta') {
+            const delta = obj.event.delta || {};
+            const text = delta.text || delta.content || '';
+            if (text) {
+              streamed += text;
+              send({
+                id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+                choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+              });
+            }
+          }
+          if (obj.type === 'result') {
+            session = obj.session_id || session;
+            finalText = textFrom(obj.result) || finalText;
+          }
+        },
+      }));
+      if (!streamed && finalText) {
+        streamed = finalText;
+        send({
+          id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+          choices: [{ index: 0, delta: { content: finalText }, finish_reason: null }],
+        });
+      }
+      const tail = {
+        id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      };
+      if (session) tail.doubao_session_id = session;
+      send(tail);
+      res.write('data: [DONE]\n\n');
+      void output;
+    } catch (error) {
+      send({
+        id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+        choices: [{ index: 0, delta: { content: `\n[错误] ${error.message}` }, finish_reason: 'stop' }],
+      });
+      res.write('data: [DONE]\n\n');
+    }
+    res.end();
+    return;
+  }
+
+  const output = await enqueue(() => runCli({ cwd, prompt, format: 'json', model, effort, sessionId }));
+  const frame = resultFrame(output.stdout);
+  if (!frame) {
+    throw Object.assign(new Error(`未能从豆包 CLI 输出中解析结果：${output.stdout.slice(-500)}`), { status: 502 });
+  }
+  const content = textFrom(frame.result);
+  const response = {
+    id: completionId(),
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model: model || frame.model || 'doubao-cli',
+    choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    doubao_session_id: frame.session_id || sessionId || null,
+  };
+  sendJson(res, 200, response);
+}
+
+async function handleModels(req, res) {
+  const objects = collectJsonObjects((await enqueue(() => runModelList())).stdout);
+  let candidates = [];
+  for (const obj of objects) {
+    const list = obj.models || obj.data || (obj.result && obj.result.models) || obj.result;
+    if (Array.isArray(list)) candidates = list;
+    else if (Array.isArray(obj)) candidates = obj;
+    if (candidates.length) break;
+  }
+  if (!candidates.length && DEFAULT_MODEL) candidates = [DEFAULT_MODEL];
+  const data = candidates.map((item) => {
+    const id = typeof item === 'string' ? item : item.id || item.name || item.model;
+    return {
+      id,
+      object: 'model',
+      created: Math.floor(Date.now() / 1000),
+      owned_by: 'doubao-cli',
+      name: typeof item === 'object' && item !== null ? item.name : undefined,
+      is_default: typeof item === 'object' && item !== null ? item.is_default : undefined,
+      efforts: typeof item === 'object' && item !== null ? item.efforts : undefined,
+      default_effort: typeof item === 'object' && item !== null ? item.default_effort : undefined,
+    };
+  }).filter((item) => item.id);
+  sendJson(res, 200, { object: 'list', data });
+}
+
+function runSimple(args, label) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(CLI.command, [...CLI.prefixArgs, ...args], {
+      cwd: DEFAULT_CWD,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: CLI.shell,
+      env: process.env,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(stderr.trim() || `${label || 'CLI'} 退出码 ${code}`));
+      resolve({ stdout, stderr, code });
+    });
+  });
+}
+
+function runModelList() {
+  return runSimple(['model', 'list', '--output-format', 'json'], 'model list');
+}
+
+function runAuthStatus() {
+  return runSimple(['auth', 'status', '--verify'], 'auth status');
+}
+
+function openBrowser(url) {
+  if (NO_BROWSER) return;
+  let command;
+  let args;
+  if (process.platform === 'win32') {
+    command = 'cmd.exe';
+    args = ['/c', 'start', '', url];
+  } else if (process.platform === 'darwin') {
+    command = 'open';
+    args = [url];
+  } else {
+    command = 'xdg-open';
+    args = [url];
+  }
+  execFile(command, args, { windowsHide: true }, (error) => {
+    if (error) console.log(`无法自动打开浏览器，请手动访问：${url}（${error.message}）`);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-Doubao-Cwd, X-Doubao-Session-Id',
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    });
+    return res.end();
+  }
+
+  if ((url.pathname === '/v1' || url.pathname === '/v1/') && req.method === 'GET') {
+    res.writeHead(302, { Location: '/' });
+    return res.end();
+  }
+
+  if (url.pathname.startsWith('/v1/') && !authorized(req)) {
+    return sendJson(res, 401, { error: { message: 'API Key 无效', type: 'invalid_api_key' } });
+  }
+
+  try {
+    if (url.pathname === '/' && req.method === 'GET') {
+      const html = fs.readFileSync(INDEX_FILE, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(html);
+    }
+    if (url.pathname === '/api/info' && req.method === 'GET') {
+      const displayHost = HOST === '0.0.0.0' ? '127.0.0.1' : HOST;
+      return sendJson(res, 200, {
+        address: `http://${displayHost}:${PORT}/v1`,
+        rootUrl: `http://${displayHost}:${PORT}`,
+        consoleUrl: `http://${displayHost}:${PORT}/`,
+        healthUrl: `http://${displayHost}:${PORT}/health`,
+        chatUrl: `http://${displayHost}:${PORT}/v1/chat/completions`,
+        modelsUrl: `http://${displayHost}:${PORT}/v1/models`,
+        cwd: DEFAULT_CWD,
+        cli: CLI.command,
+        default_model: DEFAULT_MODEL || null,
+        key_configured: Boolean(currentApiKey()),
+        key_source: apiKeySource(),
+        key_count: keyStore.keys.length,
+        active_key_id: keyStore.activeId,
+        permission_mode: PERMISSION_MODE,
+      });
+    }
+
+    // --- multi-key management -------------------------------------------------
+    if (url.pathname === '/api/keys' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        keys: keyStore.keys.map(publicKeyEntry),
+        activeId: keyStore.activeId,
+        source: apiKeySource(),
+        envKey: ENV_API_KEY || null,
+      });
+    }
+    if (url.pathname === '/api/keys' && req.method === 'POST') {
+      if (ENV_API_KEY) {
+        return sendJson(res, 409, { error: { message: '已由环境变量 DOUBAO_LOCAL_API_KEY 管理密钥，请先移除该环境变量' } });
+      }
+      const body = await readBody(req);
+      const entry = makeKeyEntry(`dbk_${crypto.randomBytes(24).toString('base64url')}`, body.label);
+      keyStore.keys.push(entry);
+      keyStore.activeId = entry.id;
+      saveKeyStore();
+      return sendJson(res, 201, { key: publicKeyEntry(entry), source: 'file' });
+    }
+
+    const keyIdMatch = url.pathname.match(/^\/api\/keys\/([^/]+)$/);
+    if (keyIdMatch && req.method === 'PATCH') {
+      if (ENV_API_KEY) {
+        return sendJson(res, 409, { error: { message: '密钥由环境变量管理，不可修改' } });
+      }
+      const id = decodeURIComponent(keyIdMatch[1]);
+      const entry = keyStore.keys.find((k) => k.id === id);
+      if (!entry) return sendJson(res, 404, { error: { message: '密钥不存在' } });
+      const body = await readBody(req);
+      if (typeof body.label === 'string') entry.label = body.label.trim().slice(0, 80);
+      if (typeof body.enabled === 'boolean') entry.enabled = body.enabled;
+      if (body.active === true && entry.enabled) keyStore.activeId = entry.id;
+      saveKeyStore();
+      return sendJson(res, 200, { key: publicKeyEntry(entry), activeId: keyStore.activeId });
+    }
+    if (keyIdMatch && req.method === 'DELETE') {
+      if (ENV_API_KEY) {
+        return sendJson(res, 409, { error: { message: '密钥由环境变量管理，不可删除' } });
+      }
+      const id = decodeURIComponent(keyIdMatch[1]);
+      const before = keyStore.keys.length;
+      keyStore.keys = keyStore.keys.filter((k) => k.id !== id);
+      if (keyStore.keys.length === before) return sendJson(res, 404, { error: { message: '密钥不存在' } });
+      if (keyStore.activeId === id) keyStore.activeId = keyStore.keys[0]?.id || '';
+      saveKeyStore();
+      return sendJson(res, 200, { ok: true, activeId: keyStore.activeId });
+    }
+    if (url.pathname === '/api/keys' && req.method === 'DELETE') {
+      if (ENV_API_KEY) {
+        return sendJson(res, 409, { error: { message: '密钥由环境变量管理，不可删除' } });
+      }
+      keyStore = { keys: [], activeId: '' };
+      saveKeyStore();
+      return sendJson(res, 200, { ok: true, source: 'none' });
+    }
+
+    // --- legacy single-key endpoints (kept for older clients) -----------------
+    if (url.pathname === '/api/key' && req.method === 'GET') {
+      return sendJson(res, 200, { key: currentApiKey(), source: apiKeySource() });
+    }
+    if (url.pathname === '/api/key' && req.method === 'POST') {
+      if (ENV_API_KEY) {
+        return sendJson(res, 409, { error: { message: '密钥由环境变量 DOUBAO_LOCAL_API_KEY 管理，请在环境变量中修改' } });
+      }
+      const body = await readBody(req);
+      const entry = makeKeyEntry(`dbk_${crypto.randomBytes(24).toString('base64url')}`, body.label);
+      keyStore.keys.push(entry);
+      keyStore.activeId = entry.id;
+      saveKeyStore();
+      return sendJson(res, 200, { key: entry.key, source: 'file' });
+    }
+    if (url.pathname === '/api/key' && req.method === 'DELETE') {
+      if (ENV_API_KEY) {
+        return sendJson(res, 409, { error: { message: '密钥由环境变量 DOUBAO_LOCAL_API_KEY 管理，请在环境变量中修改' } });
+      }
+      keyStore = { keys: [], activeId: '' };
+      saveKeyStore();
+      return sendJson(res, 200, { ok: true, source: 'none' });
+    }
+    if (url.pathname === '/api/cli-status' && req.method === 'GET') {
+      try {
+        const output = await enqueue(() => runAuthStatus());
+        return sendJson(res, 200, { ok: true, output: output.stdout.trim() || output.stderr.trim() });
+      } catch (error) {
+        return sendJson(res, 200, { ok: false, output: error.message });
+      }
+    }
+    if (url.pathname === '/health' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ok: true,
+        cli: CLI.command,
+        cwd: DEFAULT_CWD,
+        default_model: DEFAULT_MODEL || null,
+        queue_serialized: true,
+      });
+    }
+    if (url.pathname === '/v1/models' && req.method === 'GET') {
+      return await handleModels(req, res);
+    }
+    if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
+      const body = await readBody(req);
+      return await handleCompletion(req, res, body);
+    }
+    return sendJson(res, 404, { error: { message: '未找到接口', type: 'not_found' } });
+  } catch (error) {
+    return sendError(res, error);
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  const displayHost = HOST === '0.0.0.0' ? '127.0.0.1' : HOST;
+  const address = `http://${displayHost}:${PORT}`;
+  console.log('豆包本地 API 已启动');
+  console.log(`API 地址：${address}/v1`);
+  console.log(`控制台页面：${address}/`);
+  console.log(`工作目录：${DEFAULT_CWD}`);
+  console.log(`CLI：${CLI.command}${CLI.prefixArgs.length ? ' ' + CLI.prefixArgs[0] : ''}`);
+  if (currentApiKey()) {
+    console.log(`已启用 API Key 鉴权（来源：${apiKeySource()}，有效密钥 ${validKeys().length} 个）`);
+  } else {
+    console.log('未设置 API Key，/v1/* 无需鉴权');
+  }
+  openBrowser(`${address}/`);
+});
+
+process.on('SIGINT', () => server.close(() => process.exit(0)));
+process.on('SIGTERM', () => server.close(() => process.exit(0)));

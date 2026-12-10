@@ -1,0 +1,13 @@
+{
+  "name": "doubao-local-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local OpenAI-compatible HTTP API backed by Doubao CLI",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>豆包本地 API · 控制台</title>
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --blue: #2563eb;
+      --blue-soft: #eff6ff;
+      --green: #16a34a;
+      --red: #dc2626;
+      --amber: #d97706;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.04);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      line-height: 1.55;
+      padding: 28px 20px 48px;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+    h1 { font-size: 24px; margin: 0 0 4px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge.ok { background: #dcfce7; color: var(--green); }
+    .badge.warn { background: #fef3c7; color: var(--amber); }
+    .badge.err { background: #fee2e2; color: var(--red); }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; box-shadow: var(--shadow); }
+    .card.full { grid-column: 1 / -1; }
+    .card h2 { font-size: 15px; margin: 0 0 14px; display: flex; align-items: center; gap: 8px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--blue); }
+    .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
+    .label { color: var(--muted); font-size: 12px; min-width: 74px; }
+    code, .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+    .value {
+      background: #f8fafc; border: 1px solid var(--border); border-radius: 8px;
+      padding: 7px 10px; flex: 1; min-width: 200px; word-break: break-all; color: #1e293b;
+    }
+    button {
+      border: 1px solid var(--border); background: #fff; color: var(--text);
+      border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover:not(:disabled) { background: var(--blue-soft); border-color: #bfdbfe; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    button.primary:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
+    button.danger { color: var(--red); }
+    button.danger:hover:not(:disabled) { background: #fee2e2; border-color: #fecaca; }
+    .hint { color: var(--muted); font-size: 12px; margin-top: 10px; }
+    .keybox {
+      background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px;
+      padding: 12px; word-break: break-all; min-height: 44px; display: flex; align-items: center;
+    }
+    textarea, select, input[type="text"] {
+      width: 100%; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; font-size: 13px; font-family: inherit; background: #fff; color: var(--text);
+    }
+    textarea { min-height: 92px; resize: vertical; }
+    .controls { display: grid; grid-template-columns: 1fr 180px auto; gap: 10px; align-items: start; margin-bottom: 12px; }
+    .key-create { display: flex; gap: 8px; margin-bottom: 12px; }
+    .key-create input { flex: 1; min-width: 0; }
+    .key-list { display: flex; flex-direction: column; gap: 10px; max-height: 340px; overflow-y: auto; padding-right: 4px; }
+    .key-item { border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; background: #fbfcfe; }
+    .key-item.active { border-color: #bfdbfe; background: var(--blue-soft); }
+    .key-item.disabled { opacity: 0.6; }
+    .key-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .key-label { font-weight: 600; font-size: 13px; }
+    .key-value { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: var(--muted); word-break: break-all; margin: 6px 0 8px; }
+    .key-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .key-actions button { padding: 5px 9px; font-size: 12px; }
+    .tag { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+    .tag.active { background: #dbeafe; color: #1d4ed8; }
+    .tag.off { background: #f1f5f9; color: var(--muted); }
+    .tag.env { background: #fef3c7; color: var(--amber); }
+    .rename-input { display: none; margin-bottom: 8px; }
+    pre {
+      background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 14px;
+      min-height: 90px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+      font-size: 12px; margin: 0;
+    }
+    .status-line { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 18px; }
+    .status-line.error { color: var(--red); }
+    @media (max-width: 720px) {
+      .grid { grid-template-columns: 1fr; }
+      .controls { grid-template-columns: 1fr; }
+      header { flex-direction: column; align-items: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>豆包本地 API · 控制台</h1>
+        <div class="sub">服务与本页面运行在同一台机器上，数据不会发往第三方。</div>
+      </div>
+      <span id="healthBadge" class="badge warn">正在检测…</span>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2><span class="dot"></span>连接信息</h2>
+        <div class="row"><span class="label">API 地址</span><span id="address" class="value mono">—</span><button id="copyAddress">复制</button></div>
+        <div class="row"><span class="label">健康检查</span><span id="healthUrl" class="value mono">—</span><button id="testHealth">测试</button></div>
+        <div class="row"><span class="label">CLI 状态</span><span id="cliStatus" class="badge warn">检测中…</span><button id="checkCli">重新检测</button></div>
+        <div class="row"><span class="label">模型数量</span><span id="modelCount" class="value">—</span><button id="refreshModels">刷新</button></div>
+        <div class="row"><span class="label">工作目录</span><span id="cwd" class="value mono">—</span></div>
+        <div class="hint" id="cliDetail"></div>
+        <div class="hint">API 地址可直接填到 OpenAI SDK 的 <code>baseURL</code>；在浏览器中打开该地址会跳回本页面。</div>
+      </section>
+
+      <section class="card">
+        <h2><span class="dot"></span>API 密钥 <span id="keyCount" class="tag" style="background:#f1f5f9;color:var(--muted)">—</span></h2>
+        <div class="row" style="margin-top:-4px;margin-bottom:10px">
+          <span class="label">来源</span><span id="keySource" class="badge warn">—</span>
+        </div>
+        <div class="key-create">
+          <input type="text" id="newKeyLabel" placeholder="备注名（可选），如：给 VS Code 用" maxlength="80" />
+          <button id="createKey" class="primary">生成密钥</button>
+        </div>
+        <div id="keyList" class="key-list"><div class="hint">读取中…</div></div>
+        <div class="row" style="margin-top:12px">
+          <button id="deleteAllKeys" class="danger">清除全部</button>
+        </div>
+        <div class="hint">
+          可生成多个密钥并行使用，每个都独立生效；「当前」密钥用于下方快速测试，且会被记住。全部保存在本机
+          <code>data/keys.json</code>。调用 <code>/v1/*</code> 时带上
+          <code>Authorization: Bearer &lt;密钥&gt;</code>。若由环境变量设置，请到环境变量中修改。
+        </div>
+      </section>
+
+      <section class="card full">
+        <h2><span class="dot"></span>快速测试</h2>
+        <div class="controls">
+          <textarea id="prompt" placeholder="输入一条测试消息，例如：只回复 OK">只回复 OK 两个字母</textarea>
+          <select id="modelSelect" title="模型"><option value="">自动（CLI 默认）</option></select>
+          <button id="sendTest" class="primary">发送请求</button>
+        </div>
+        <pre id="response">结果会显示在这里…</pre>
+        <div id="statusLine" class="status-line"></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const state = { info: null, keys: [], activeId: '', source: 'none', envKey: null, models: [] };
+    const $ = (id) => document.getElementById(id);
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, options);
+      let data;
+      try { data = await response.json(); } catch { data = {}; }
+      if (!response.ok) throw new Error(data.error?.message || `HTTP ${response.status}`);
+      return data;
+    }
+
+    function activeKey() {
+      const found = state.keys.find((k) => k.id === state.activeId && k.enabled);
+      return found ? found.key : (state.keys.find((k) => k.enabled) || {}).key || '';
+    }
+
+    function authHeaders() {
+      const key = activeKey();
+      return key ? { Authorization: `Bearer ${key}` } : {};
+    }
+
+    function setStatus(message, isError = false) {
+      $('statusLine').textContent = message;
+      $('statusLine').className = `status-line${isError ? ' error' : ''}`;
+    }
+
+    async function copy(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        setStatus('已复制到剪贴板');
+      } catch {
+        setStatus('复制失败，请手动选中复制', true);
+      }
+    }
+
+    async function refreshInfo() {
+      const info = await api('/api/info');
+      state.info = info;
+      $('address').textContent = info.address;
+      $('healthUrl').textContent = info.healthUrl;
+      $('cwd').textContent = info.cwd;
+    }
+
+    function maskKey(key) {
+      if (!key) return '';
+      return key.length <= 14 ? key : `${key.slice(0, 10)}…${key.slice(-6)}`;
+    }
+
+    function renderKeys() {
+      const source = state.source;
+      $('keySource').textContent = source === 'env' ? '环境变量' : source === 'file' ? '本机文件' : '未启用';
+      $('keySource').className = `badge ${source === 'none' ? 'warn' : 'ok'}`;
+      $('keyCount').textContent = `${state.keys.length} 个`;
+      const locked = source === 'env';
+      $('createKey').disabled = locked;
+      $('deleteAllKeys').disabled = locked || state.keys.length === 0;
+      $('newKeyLabel').disabled = locked;
+
+      const list = $('keyList');
+      list.innerHTML = '';
+      if (locked) {
+        const item = document.createElement('div');
+        item.className = 'key-item active';
+        item.innerHTML = `
+          <div class="key-head"><span class="key-label">环境变量密钥</span><span class="tag env">只读</span></div>
+          <div class="key-value mono">${maskKey(state.envKey || '')}</div>
+          <div class="key-actions"><button data-act="copy" data-key="${state.envKey || ''}">复制</button></div>`;
+        list.appendChild(item);
+      } else if (!state.keys.length) {
+        const hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.textContent = '暂无密钥（/v1/* 无需鉴权）。点上方按钮生成第一个。';
+        list.appendChild(hint);
+      }
+      for (const k of state.keys) {
+        const item = document.createElement('div');
+        item.className = `key-item${k.id === state.activeId ? ' active' : ''}${k.enabled ? '' : ' disabled'}`;
+        const tag = k.enabled
+          ? (k.id === state.activeId ? '<span class="tag active">当前</span>' : '')
+          : '<span class="tag off">已停用</span>';
+        item.innerHTML = `
+          <div class="key-head">
+            <span class="key-label">${escapeHtml(k.label || '未命名密钥')}</span>
+            ${tag}
+          </div>
+          <div class="rename-input"><input type="text" class="renameField" value="${escapeHtml(k.label || '')}" maxlength="80" placeholder="备注名" /></div>
+          <div class="key-value mono" title="${k.key}">${maskKey(k.key)}</div>
+          <div class="key-actions">
+            <button data-act="copy" data-key="${k.key}">复制</button>
+            ${k.enabled ? `<button data-act="activate" data-id="${k.id}" ${k.id === state.activeId ? 'disabled' : ''}>设为当前</button>` : ''}
+            <button data-act="rename" data-id="${k.id}">重命名</button>
+            ${k.enabled ? `<button data-act="disable" data-id="${k.id}">停用</button>` : `<button data-act="enable" data-id="${k.id}">启用</button>`}
+            <button data-act="delete" data-id="${k.id}" class="danger">删除</button>
+          </div>`;
+        list.appendChild(item);
+      }
+    }
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+      })[ch]);
+    }
+
+    async function refreshKey() {
+      const data = await api('/api/keys');
+      state.keys = data.keys || [];
+      state.activeId = data.activeId || '';
+      state.source = data.source || 'none';
+      state.envKey = data.envKey || null;
+      renderKeys();
+    }
+
+    async function refreshModels() {
+      const data = await api('/v1/models', { headers: authHeaders() });
+      state.models = data.data || [];
+      $('modelCount').textContent = String(state.models.length);
+      const select = $('modelSelect');
+      const current = select.value;
+      select.innerHTML = '<option value="">自动（CLI 默认）</option>';
+      for (const model of state.models) {
+        const option = document.createElement('option');
+        option.value = model.id;
+        option.textContent = model.name ? `${model.name} · ${model.id}` : model.id;
+        select.appendChild(option);
+      }
+      select.value = current;
+    }
+
+    async function checkCli() {
+      const data = await api('/api/cli-status');
+      $('cliStatus').textContent = data.ok ? '已登录' : '未登录';
+      $('cliStatus').className = `badge ${data.ok ? 'ok' : 'err'}`;
+      $('cliDetail').textContent = data.output || '';
+    }
+
+    async function testHealth() {
+      const data = await api('/health');
+      $('healthBadge').textContent = data.ok ? '服务正常' : '服务异常';
+      $('healthBadge').className = `badge ${data.ok ? 'ok' : 'err'}`;
+      setStatus(`健康检查通过，CLI：${data.cli}`);
+    }
+
+    async function sendTest() {
+      const prompt = $('prompt').value.trim();
+      if (!prompt) return setStatus('请先输入测试消息', true);
+      $('sendTest').disabled = true;
+      $('response').textContent = '请求中…';
+      setStatus('');
+      try {
+        const body = { messages: [{ role: 'user', content: prompt }] };
+        if ($('modelSelect').value) body.model = $('modelSelect').value;
+        const data = await api('/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify(body),
+        });
+        $('response').textContent = data.choices?.[0]?.message?.content ?? JSON.stringify(data, null, 2);
+        setStatus(`请求成功，模型：${data.model}，会话：${data.doubao_session_id || '无'}`);
+      } catch (error) {
+        $('response').textContent = error.message;
+        setStatus(error.message, true);
+      } finally {
+        $('sendTest').disabled = false;
+      }
+    }
+
+    $('copyAddress').onclick = () => copy(state.info?.address || '');
+    $('testHealth').onclick = () => testHealth().catch((e) => setStatus(e.message, true));
+    $('checkCli').onclick = () => checkCli().catch((e) => setStatus(e.message, true));
+    $('refreshModels').onclick = () => refreshModels().catch((e) => setStatus(e.message, true));
+    $('sendTest').onclick = sendTest;
+
+    $('createKey').onclick = async () => {
+      try {
+        const label = $('newKeyLabel').value.trim();
+        const data = await api('/api/keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ label }),
+        });
+        $('newKeyLabel').value = '';
+        await refreshKey();
+        setStatus(`已生成密钥「${label || '未命名'}」：${data.key.key}`);
+      } catch (e) { setStatus(e.message, true); }
+    };
+    $('deleteAllKeys').onclick = async () => {
+      if (!confirm('确定清除全部本机 API 密钥吗？清除后 /v1/* 将无需鉴权。')) return;
+      try {
+        await api('/api/keys', { method: 'DELETE' });
+        await refreshKey();
+        setStatus('全部密钥已清除');
+      } catch (e) { setStatus(e.message, true); }
+    };
+
+    $('keyList').addEventListener('click', async (event) => {
+      const button = event.target.closest('button[data-act]');
+      if (!button) return;
+      const act = button.dataset.act;
+      const id = button.dataset.id;
+      try {
+        if (act === 'copy') return copy(button.dataset.key || '');
+        if (act === 'activate') {
+          await api(`/api/keys/${encodeURIComponent(id)}`, {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ active: true }),
+          });
+          await refreshKey();
+          setStatus('已切换当前密钥');
+        } else if (act === 'enable' || act === 'disable') {
+          await api(`/api/keys/${encodeURIComponent(id)}`, {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: act === 'enable' }),
+          });
+          await refreshKey();
+          setStatus(act === 'enable' ? '密钥已启用' : '密钥已停用');
+        } else if (act === 'rename') {
+          const item = button.closest('.key-item');
+          const box = item.querySelector('.rename-input');
+          const field = item.querySelector('.renameField');
+          if (box.style.display === 'block') {
+            const label = field.value.trim();
+            await api(`/api/keys/${encodeURIComponent(id)}`, {
+              method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ label }),
+            });
+            await refreshKey();
+            setStatus('备注已更新');
+          } else {
+            box.style.display = 'block';
+            field.focus();
+          }
+        } else if (act === 'delete') {
+          if (!confirm('确定删除这个密钥吗？使用它的客户端需要换成其它密钥。')) return;
+          await api(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          await refreshKey();
+          setStatus('密钥已删除');
+        }
+      } catch (e) { setStatus(e.message, true); }
+    });
+
+    (async () => {
+      try {
+        await refreshInfo();
+        await refreshKey();
+        await Promise.all([testHealth(), checkCli(), refreshModels()]);
+      } catch (error) {
+        setStatus(`初始化失败：${error.message}`, true);
+      }
+    })();
+  </script>
+</body>
+</html>
