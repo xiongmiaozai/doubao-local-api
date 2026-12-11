@@ -57,7 +57,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const STARTED_AT = Date.now();
 
 // 服务运行开关。控制台的「停止服务」是软停止：进程保留、页面继续可用，
@@ -185,8 +185,26 @@ function readKeyStoreFile(file) {
   return null;
 }
 
-function saveKeyStore() {
+// 本进程内被显式删除的密钥值。写盘时的合并逻辑要跳过它们，
+// 否则「删掉的密钥」会被磁盘上的旧副本又加回来。
+const deletedKeyValues = new Set();
+
+// 写盘。默认会先把磁盘上已有、内存里没有的密钥合并进来：
+// 多个实例同时运行（或手工编辑 keys.json）时，避免用内存快照整份覆盖，
+// 导致其它实例新增的密钥凭空消失。清空全部密钥才传 { skipMerge: true }。
+function saveKeyStore(options = {}) {
   fs.mkdirSync(path.dirname(KEYS_FILE), { recursive: true });
+  if (!options.skipMerge) {
+    const disk = readKeyStoreFile(KEYS_FILE);
+    if (disk) {
+      for (const entry of disk.keys) {
+        if (deletedKeyValues.has(entry.key)) continue;
+        if (keyStore.keys.some((k) => k.key === entry.key || k.id === entry.id)) continue;
+        keyStore.keys.push(entry);
+      }
+    }
+  }
+  keyStore.keys = keyStore.keys.filter((k) => !deletedKeyValues.has(k.key));
   fs.writeFileSync(KEYS_FILE, JSON.stringify(keyStore, null, 2), { encoding: 'utf8', mode: 0o600 });
   keysFileMtime = keysFileStamp();
 }
@@ -892,9 +910,19 @@ const server = http.createServer(async (req, res) => {
     reloadKeyStoreIfChanged();
   }
 
-  // /api/* 会明文返回密钥，必须挡住跨站请求：浏览器跨源 fetch 一定带 Origin，
-  // 而同源访问（直接打开控制台）不带。仅本机地址放行。
+  // /api/* 会明文返回密钥，必须挡住浏览器跨站请求：浏览器跨源 fetch 一定带 Origin，
+  // 而同源访问（直接打开控制台）不带。
+  // 同时限制为「仅本机 socket」：否则同一局域网里任何人打开 http://<本机IP>:8787/
+  // 都能读到全部明文密钥，等于门禁形同虚设。手机端只用 /v1/*，不需要管理接口。
   if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+    if (!PUBLIC_MODE && !isLoopback(req)) {
+      return sendJson(res, 403, {
+        error: {
+          message: '管理接口仅限本机访问，请在本机浏览器打开 http://127.0.0.1:' + PORT + '/',
+          type: 'lan_management_forbidden',
+        },
+      });
+    }
     const origin = req.headers.origin;
     if (origin) {
       let sameLocal = false;
@@ -1098,8 +1126,10 @@ const server = http.createServer(async (req, res) => {
       }
       const id = decodeURIComponent(keyIdMatch[1]);
       const before = keyStore.keys.length;
+      const removed = keyStore.keys.filter((k) => k.id === id);
       keyStore.keys = keyStore.keys.filter((k) => k.id !== id);
       if (keyStore.keys.length === before) return sendJson(res, 404, { error: { message: '密钥不存在' } });
+      removed.forEach((k) => deletedKeyValues.add(k.key));
       if (keyStore.activeId === id) keyStore.activeId = keyStore.keys[0]?.id || '';
       saveKeyStore();
       return sendJson(res, 200, { ok: true, activeId: keyStore.activeId });
@@ -1108,8 +1138,9 @@ const server = http.createServer(async (req, res) => {
       if (ENV_API_KEY) {
         return sendJson(res, 409, { error: { message: '密钥由环境变量管理，不可删除' } });
       }
+      keyStore.keys.forEach((k) => deletedKeyValues.add(k.key));
       keyStore = { keys: [], activeId: '' };
-      saveKeyStore();
+      saveKeyStore({ skipMerge: true });
       return sendJson(res, 200, { ok: true, source: 'none' });
     }
 
@@ -1132,8 +1163,9 @@ const server = http.createServer(async (req, res) => {
       if (ENV_API_KEY) {
         return sendJson(res, 409, { error: { message: '密钥由环境变量 DOUBAO_LOCAL_API_KEY 管理，请在环境变量中修改' } });
       }
+      keyStore.keys.forEach((k) => deletedKeyValues.add(k.key));
       keyStore = { keys: [], activeId: '' };
-      saveKeyStore();
+      saveKeyStore({ skipMerge: true });
       return sendJson(res, 200, { ok: true, source: 'none' });
     }
     if (url.pathname === '/api/cli-status' && req.method === 'GET') {
