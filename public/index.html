@@ -352,6 +352,12 @@
   .msg .meta { font-size: 11px; color: var(--muted); margin-top: 4px; }
   .bubble .tick { font-family: var(--mono); font-size: 12px; background: var(--panel-3); padding: 1px 5px; border-radius: 5px; }
   .bubble pre.inline-code { background: #0b1220; color: #d8e2f6; padding: 10px 12px; border-radius: 9px; overflow: auto; font-family: var(--mono); font-size: 11.8px; margin: 8px 0; white-space: pre; }
+  .bubble .think { margin: 0 0 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-3); overflow: hidden; }
+  .bubble .think > summary { cursor: pointer; padding: 6px 10px; font-size: 11.5px; color: var(--muted); list-style: none; user-select: none; }
+  .bubble .think > summary::-webkit-details-marker { display: none; }
+  .bubble .think > summary::before { content: '▸ '; color: var(--accent); }
+  .bubble .think[open] > summary::before { content: '▾ '; }
+  .bubble .think .think-body { padding: 0 10px 8px; font-size: 12.5px; line-height: 1.62; color: var(--muted); white-space: pre-wrap; border-top: 1px solid var(--border); padding-top: 8px; }
   .composer { border-top: 1px solid var(--border); padding-top: 14px; margin-top: auto; }
   .composer textarea { min-height: 74px; max-height: 200px; }
   .composer-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
@@ -680,6 +686,7 @@
             <div class="row">
               <select class="input" id="chatModel" style="width:250px;height:32px"></select>
               <label class="switch"><input type="checkbox" id="streamToggle" checked /><span class="track"></span>流式</label>
+              <label class="switch"><input type="checkbox" id="reasonToggle" /><span class="track"></span>思考</label>
               <button class="btn sm ghost" id="clearChat"><svg class="ic sm"><use href="#i-trash"/></svg>清空</button>
             </div>
           </div>
@@ -1274,9 +1281,15 @@
       const pending = msg.streaming && !msg.content
         ? '<span class="typing"><i></i><i></i><i></i></span>'
         : '';
+      const think = msg.reasoning
+        ? '<details class="think"' + (msg.streaming && !msg.content ? ' open' : '') + '>' +
+            '<summary>思考过程 · ' + msg.reasoning.length + ' 字</summary>' +
+            '<div class="think-body">' + escapeHtml(msg.reasoning) + '</div>' +
+          '</details>'
+        : '';
       return '<div class="' + cls + '" data-index="' + index + '">' +
         '<div class="avatar">' + avatar + '</div>' +
-        '<div class="body"><div class="bubble">' + content + pending + '</div>' +
+        '<div class="body"><div class="bubble">' + think + content + pending + '</div>' +
         (meta.length ? '<div class="meta">' + escapeHtml(meta.join(' · ')) + '</div>' : '') +
         '</div></div>';
     }).join('');
@@ -1309,7 +1322,7 @@
 
     input.value = '';
     state.chat.push({ role: 'user', content: text });
-    const assistant = { role: 'assistant', content: '', streaming: true };
+    const assistant = { role: 'assistant', content: '', reasoning: '', streaming: true };
     state.chat.push(assistant);
     state.chatting = true;
     $('sendBtn').disabled = true;
@@ -1324,6 +1337,7 @@
       .map((m) => ({ role: m.role, content: m.content }));
     const body = { messages: messages, stream: stream };
     if (model) body.model = model;
+    if ($('reasonToggle').checked) body.reasoning = true;
 
     const started = performance.now();
     try {
@@ -1356,6 +1370,10 @@
             try {
               const json = JSON.parse(payload);
               const delta = json.choices && json.choices[0] && json.choices[0].delta;
+              if (delta && delta.reasoning_content) {
+                assistant.reasoning += delta.reasoning_content;
+                renderChat();
+              }
               if (delta && delta.content) {
                 assistant.content += delta.content;
                 renderChat();
@@ -1365,7 +1383,9 @@
         }
       } else {
         const data = await res.json();
-        assistant.content = (data.choices && data.choices[0] && data.choices[0].message.content) || '';
+        const reply = (data.choices && data.choices[0] && data.choices[0].message) || {};
+        assistant.content = reply.content || '';
+        assistant.reasoning = reply.reasoning_content || '';
         assistant.model = data.model;
       }
       assistant.ms = Math.round(performance.now() - started);

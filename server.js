@@ -66,7 +66,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.3.2';
+const VERSION = '1.4.0';
 const STARTED_AT = Date.now();
 
 // 服务运行开关。控制台的「停止服务」是软停止：进程保留、页面继续可用，
@@ -706,6 +706,145 @@ function messagesToPrompt(messages) {
   }).join('\n\n');
 }
 
+// --- 模拟思考通道 ------------------------------------------------------------
+// CLI 的 stream-json 只输出最终文本，推理过程被它自己丢掉了（实测四种帧里
+// 没有 thinking_delta，日志里也搜不到 reasoning）。
+// 这里用一段提示词约定让模型把推理写进 <analysis>，网关再把它拆到
+// reasoning_content 字段，Cherry Studio / Open WebUI 这类客户端会折叠显示。
+const REASONING_DEFAULT = process.env.DOUBAO_REASONING_DEFAULT === '1';
+const REASONING_FIELD = process.env.DOUBAO_REASONING_FIELD || 'reasoning_content';
+const REASONING_TAGS = ['analysis', 'thinking', 'thought'];
+
+const REASONING_INSTRUCTION = [
+  '【输出格式约定｜优先级最高】你这次的回复必须严格按下面两段组织，不得省略：',
+  '第一段：以 <analysis> 开头、以 </analysis> 结尾，里面写你完整的推理过程（可以分段、列表、演算）。',
+  '第二段：紧接着写最终回答，不要重复推理内容，也不要出现 <analysis> 或 </analysis> 标签。',
+  '即使问题很简单，也必须先在 <analysis> 里写下你的确认过程，再给最终回答。',
+].join('\n');
+
+function withReasoningPrompt(prompt) {
+  return `${REASONING_INSTRUCTION}\n\n---\n\n${prompt}`;
+}
+
+// 流式分片时标签可能被切在两次 delta 之间（比如先到 "<analy" 再到 "sis>"），
+// 所以这里是一个状态机：detect（还没见到标签）→ analysis → text。
+function createReasoningSplitter() {
+  let state = 'detect';
+  let buf = '';
+  // 进入正文后先吃掉行首空白：闭合标签和正文之间常有空行，
+  // 分片和整块两条路径必须给出一致的结果。
+  let stripLeading = true;
+
+  const openTags = REASONING_TAGS.map((t) => `<${t}>`);
+
+  // 结尾有多少字符可能是「闭合标签的前半截」，这些必须留在缓冲区等下一片。
+  function holdTail(s) {
+    let hold = 0;
+    for (const tag of REASONING_TAGS) {
+      const close = `</${tag}>`;
+      for (let i = Math.min(close.length - 1, s.length); i > 0; i -= 1) {
+        if (s.slice(s.length - i).toLowerCase() === close.slice(0, i)) {
+          hold = Math.max(hold, i);
+          break;
+        }
+      }
+    }
+    return hold;
+  }
+
+  function findClose(s) {
+    const lower = s.toLowerCase();
+    let best = null;
+    for (const tag of REASONING_TAGS) {
+      const close = `</${tag}>`;
+      const at = lower.indexOf(close);
+      if (at >= 0 && (!best || at < best.index)) best = { index: at, len: close.length };
+    }
+    return best;
+  }
+
+  function drain(final) {
+    const out = { reasoning: '', content: '' };
+
+    if (state === 'detect') {
+      const trimmed = buf.replace(/^[\s\uFEFF]+/, '');
+      const lower = trimmed.toLowerCase();
+      const hit = openTags.find((t) => lower.startsWith(t));
+      if (hit) {
+        state = 'analysis';
+        buf = trimmed.slice(hit.length).replace(/^\r?\n/, '');
+      } else {
+        // 可能是标签的前半截，等下一片再说。
+        const maybeTag = lower.startsWith('<') && openTags.some((t) => t.startsWith(lower));
+        if (!final && (trimmed === '' || maybeTag)) return out;
+        state = 'text';
+      }
+    }
+
+    if (state === 'analysis') {
+      const close = findClose(buf);
+      if (close) {
+        out.reasoning = buf.slice(0, close.index);
+        buf = buf.slice(close.index + close.len).replace(/^[\s\uFEFF]+/, '');
+        state = 'text';
+        out.content = buf;
+        buf = '';
+        if (out.content) stripLeading = false;
+        return out;
+      }
+      if (final) {
+        out.reasoning = buf;
+        buf = '';
+        return out;
+      }
+      const hold = holdTail(buf);
+      out.reasoning = buf.slice(0, buf.length - hold);
+      buf = buf.slice(buf.length - hold);
+      return out;
+    }
+
+    out.content = buf;
+    buf = '';
+    if (stripLeading) {
+      out.content = out.content.replace(/^[\s\uFEFF]+/, '');
+      if (out.content) stripLeading = false;
+    }
+    return out;
+  }
+
+  return {
+    push(chunk) {
+      buf += chunk;
+      return drain(false);
+    },
+    flush() {
+      return drain(true);
+    },
+  };
+}
+
+function splitReasoning(text) {
+  const splitter = createReasoningSplitter();
+  const first = splitter.push(text);
+  const rest = splitter.flush();
+  return {
+    reasoning: first.reasoning + rest.reasoning,
+    content: first.content + rest.content,
+  };
+}
+
+// 支持三种写法：请求体 reasoning/thinking/enable_reasoning 布尔值、
+// 请求头 x-doubao-reasoning，或者环境变量默认开启。
+function reasoningEnabledFor(req, body) {
+  const header = String(req.headers['x-doubao-reasoning'] || '').toLowerCase();
+  if (header === '1' || header === 'true') return true;
+  if (header === '0' || header === 'false') return false;
+  const flag = body.reasoning ?? body.thinking ?? body.enable_reasoning;
+  if (typeof flag === 'boolean') return flag;
+  if (typeof flag === 'string') return flag === '1' || flag.toLowerCase() === 'true';
+  return REASONING_DEFAULT;
+}
+
 function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effort, sessionId, onLine }) {
   return new Promise((resolve, reject) => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'doubao-local-api-'));
@@ -846,7 +985,10 @@ async function handleCompletion(req, res, body) {
   const chatStartedAt = Date.now();
   // Never let a remote caller choose where the local CLI runs.
   const cwd = validateCwd(PUBLIC_MODE ? DEFAULT_CWD : (body.doubao_cwd || req.headers['x-doubao-cwd']));
-  const prompt = messagesToPrompt(body.messages);
+  // 开启思考通道时，提示词末尾追加一段格式约定，网关再把 <analysis> 拆出来。
+  const reasoning = reasoningEnabledFor(req, body);
+  const basePrompt = messagesToPrompt(body.messages);
+  const prompt = reasoning ? withReasoningPrompt(basePrompt) : basePrompt;
   // model 可写成 "provider/model" 指定上游；不带前缀走默认 provider。
   const routed = routeModel(body.model && body.model !== 'auto' ? body.model : DEFAULT_MODEL);
   const provider = routed.provider;
@@ -874,30 +1016,42 @@ async function handleCompletion(req, res, body) {
     let streamed = '';
     let finalText = '';
     let session = sessionId;
+    let reasoningChars = 0;
+    const splitter = reasoning ? createReasoningSplitter() : null;
+    // 思考片段走 reasoning_content，正文走 content，两者共用一条 SSE。
+    const emit = (piece) => {
+      if (piece.reasoning) {
+        reasoningChars += piece.reasoning.length;
+        send({
+          id, object: 'chat.completion.chunk', created, model: modelLabel,
+          choices: [{ index: 0, delta: { [REASONING_FIELD]: piece.reasoning }, finish_reason: null }],
+        });
+      }
+      if (piece.content) {
+        streamed += piece.content;
+        send({
+          id, object: 'chat.completion.chunk', created, model: modelLabel,
+          choices: [{ index: 0, delta: { content: piece.content }, finish_reason: null }],
+        });
+      }
+    };
     try {
       const output = await enqueueFor(provider.id, () => runCli({
         provider, cwd, prompt, format: 'stream-json', model, effort, sessionId,
         onLine: (obj) => {
           const delta = provider.deltaText(obj);
-          if (delta) {
-            streamed += delta;
-            send({
-              id, object: 'chat.completion.chunk', created, model: modelLabel,
-              choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
-            });
-          }
+          if (delta) emit(splitter ? splitter.push(delta) : { content: delta });
           if (obj.type === 'result') {
             session = provider.frameSessionId(obj) || session;
             finalText = provider.frameText(obj) || finalText;
           }
         },
       }), 'chat·stream');
+      // 把分片器里没吐完的尾巴放出来。
+      if (splitter) emit(splitter.flush());
       if (!streamed && finalText) {
-        streamed = finalText;
-        send({
-          id, object: 'chat.completion.chunk', created, model: modelLabel,
-          choices: [{ index: 0, delta: { content: finalText }, finish_reason: null }],
-        });
+        // 上游没有流式增量时，用 result 帧的完整文本再走一遍拆分。
+        emit(splitter ? splitReasoning(finalText) : { content: finalText });
       }
       const tail = {
         id, object: 'chat.completion.chunk', created, model: modelLabel,
@@ -929,13 +1083,16 @@ async function handleCompletion(req, res, body) {
   if (!frame) {
     throw Object.assign(new Error(`未能从 ${provider.label} 输出中解析结果：${output.stdout.slice(-500)}`), { status: 502 });
   }
-  const content = provider.frameText(frame);
+  const rawText = provider.frameText(frame);
+  const split = reasoning ? splitReasoning(rawText) : { reasoning: '', content: rawText };
+  const message = { role: 'assistant', content: split.content };
+  if (split.reasoning) message[REASONING_FIELD] = split.reasoning;
   const response = {
     id: completionId(),
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
     model: model || frame.model || provider.ownedBy,
-    choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+    choices: [{ index: 0, message, finish_reason: 'stop' }],
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
   response[sessionField] = provider.frameSessionId(frame) || sessionId || null;
@@ -1240,6 +1397,8 @@ const server = http.createServer(async (req, res) => {
         lan_url: `http://${localLanIp() || '<本机IP>'}:${PORT}`,
         listen_all: HOST === '0.0.0.0',
         permission_mode: PERMISSION_MODE,
+        reasoning_default: REASONING_DEFAULT,
+        reasoning_field: REASONING_FIELD,
         version: VERSION,
         packaged: IS_SEA,
         state: serviceRunning ? 'running' : 'paused',

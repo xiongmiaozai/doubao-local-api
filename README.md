@@ -113,7 +113,11 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 | `DOUBAO_PUBLIC_RPM` | `20` | 公网模式下每 IP 每分钟允许的请求数；设为 `0` 表示不限流（不推荐） |
 | `DOUBAO_TRUST_PROXY` | `0` | 设为 `1` 时信任反向代理传来的 `X-Forwarded-For` 用于限流；只有在确认请求必经你自己的代理时才开启 |
 | `NO_BROWSER` | `0` | 设为 `1` 时启动不自动打开网页；`PUBLIC_MODE=1` 时自动视为 `1` |
-| `DOUBAO_TIMEOUT_MS` | `600000` | 单次任务超时 |
+| `DOUBAO_TIMEOUT_MS` | `0`（不限制） | 单次对话总超时；`0` 表示一直跑到上游自己结束 |
+| `DOUBAO_SIMPLE_TIMEOUT_MS` | `0`（不限制） | 列模型、查登录态这类轻量命令的超时 |
+| `DOUBAO_STREAM_IDLE_MS` | `0`（不限制） | 流式请求连续多久无输出判定卡死；`0` 表示不检测 |
+| `DOUBAO_REASONING_DEFAULT` | `0` | 设为 `1` 时所有请求默认开启思考通道（见「思考过程」） |
+| `DOUBAO_REASONING_FIELD` | `reasoning_content` | 思考内容的字段名，可改为 `reasoning` |
 | `DOUBAO_CLI` | 自动 | 手动指定 CLI 命令路径 |
 | `DOUBAO_NODE` | 自动 | 打包成 exe 后，手动指定用来运行豆包 CLI 的 `node.exe` 路径 |
 
@@ -295,6 +299,47 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
 - `doubao_cwd`：本次任务工作目录，需为已存在目录（也可用请求头 `X-Doubao-Cwd`）
 - `doubao_effort`：本次推理强度
 - `doubao_session_id`：续接会话
+- `reasoning`：开启思考通道（见下节）
+
+## 思考过程（模拟）
+
+豆包 CLI 的 `stream-json` 只有四类帧（`system` / `stream_event` / `assistant` / `result`），
+推理过程在 CLI 内部就被丢掉了，日志里也搜不到。所以这里用「提示词约定 + 网关拆分」模拟出一个
+`reasoning_content` 通道：
+
+1. 请求开启思考通道时，网关在提示词最前面追加一段格式约定，要求模型先写 `<analysis>…</analysis>`，再写最终回答；
+2. 网关按字符流解析，标签被切在两次分片之间也能正确识别（`<analysis>` / `<thinking>` / `<thought>` 都接受）；
+3. 推理部分走 `reasoning_content` 字段，正文走 `content`，两者共用同一条 SSE；标签本身不会出现在正文里。
+
+开启方式（三种，任选）：
+
+```bash
+# 1. 请求体
+-d '{"reasoning":true, ...}'
+# 2. 请求头
+-H "X-Doubao-Reasoning: 1"
+# 3. 全局默认（启动前设置）
+set DOUBAO_REASONING_DEFAULT=1
+```
+
+关闭优先于开启：请求体 `"reasoning": false` 或请求头 `x-doubao-reasoning: 0` 会覆盖环境变量。
+
+非流式返回：
+
+```json
+{"choices":[{"message":{"role":"assistant","reasoning_content":"先确认题意…","content":"这个数是 8。"}}]}
+```
+
+流式返回的每个 chunk 里，`delta.reasoning_content` 与 `delta.content` 互斥出现，
+客户端按字段分别累积即可。Cherry Studio、Open WebUI、LobeChat 等识别 `reasoning_content`
+的客户端会自动把它渲染成可折叠的「思考中」区块。
+
+注意：
+
+- 这**不是**上游真正的推理通道，是提示词约束出来的，模型偶尔会无视格式（此时正文照常返回，只是没有 `reasoning_content`）；
+- 每次请求会多约 200 字符的提示词开销；
+- 字段名可通过 `DOUBAO_REASONING_FIELD` 改成 `reasoning`（部分客户端用这个名字）；
+- 控制台「对话测试」页有独立的「思考」开关，可用来直接观察效果。
 
 ## DeepSeek 模型
 
