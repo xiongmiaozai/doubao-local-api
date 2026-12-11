@@ -7,19 +7,61 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 
+// Packaged as a single executable with Node's Single Executable Application
+// (SEA) support. Inside a SEA there is no script file on disk, so assets and
+// the writable data directory have to be resolved differently.
+let sea = null;
+try {
+  const candidate = require('node:sea');
+  if (candidate && typeof candidate.isSea === 'function' && candidate.isSea()) sea = candidate;
+} catch {
+  sea = null;
+}
+const IS_SEA = Boolean(sea);
+const BASE_DIR = IS_SEA ? path.dirname(process.execPath) : __dirname;
+
 const PORT = Number.parseInt(process.env.PORT || '8787', 10);
 const HOST = process.env.HOST || '127.0.0.1';
+// PUBLIC_MODE=1 hardens the service for exposure through a public HTTPS proxy.
+// Local-only usage stays exactly the same when it is not set.
+const PUBLIC_MODE = process.env.PUBLIC_MODE === '1';
+// 本地模式默认不校验 API Key；要恢复鉴权设 DOUBAO_REQUIRE_AUTH=1。
+const REQUIRE_AUTH = PUBLIC_MODE || process.env.DOUBAO_REQUIRE_AUTH === '1';
+const TRUST_PROXY = process.env.DOUBAO_TRUST_PROXY === '1';
+const PUBLIC_RPM = Number.parseInt(process.env.DOUBAO_PUBLIC_RPM || '20', 10);
 const ENV_API_KEY = process.env.DOUBAO_LOCAL_API_KEY || '';
-const NO_BROWSER = process.env.NO_BROWSER === '1';
+const NO_BROWSER = process.env.NO_BROWSER === '1' || PUBLIC_MODE;
 const DEFAULT_MODEL = process.env.DOUBAO_MODEL || '';
 const DEFAULT_EFFORT = process.env.DOUBAO_EFFORT || '';
 const PERMISSION_MODE = process.env.DOUBAO_PERMISSION_MODE || 'ask_risky';
-const TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_TIMEOUT_MS || '600000', 10);
+const TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_TIMEOUT_MS || (PUBLIC_MODE ? '120000' : '600000'), 10);
 const DEFAULT_CWD = path.resolve(process.env.DOUBAO_WORKDIR || process.cwd());
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = path.join(BASE_DIR, 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'keys.json');
 const LEGACY_KEY_FILE = path.join(DATA_DIR, 'api-key.txt');
-const INDEX_FILE = path.join(__dirname, 'public', 'index.html');
+const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
+const INDEX_ASSET = 'public/index.html';
+
+// The console page ships as a SEA asset inside the packaged exe, and as a
+// plain file when running from source.
+function readIndexHtml() {
+  try {
+    return fs.readFileSync(INDEX_FILE, 'utf8');
+  } catch (error) {
+    if (sea) {
+      try {
+        return sea.getAsset(INDEX_ASSET, 'utf8');
+      } catch {
+        // fall through to the message below
+      }
+    }
+    return `<!doctype html><meta charset="utf-8"><title>doubao-local-api</title>
+<body style="font-family:system-ui;padding:32px;line-height:1.7">
+<h1>控制台页面缺失</h1>
+<p>找不到 public/index.html，API 仍可用：<code>http://127.0.0.1:${PORT}/v1</code></p>
+</body>`;
+  }
+}
 
 // Multiple API keys live in one local file. "active" is the one the console
 // uses for quick tests; every enabled key is accepted by /v1/*.
@@ -107,12 +149,97 @@ function apiKeySource() {
   return 'none';
 }
 
+// A publicly reachable instance must never run without authentication.
+if (PUBLIC_MODE && !currentApiKey()) {
+  console.error('PUBLIC_MODE=1 时必须先配置 API Key（DOUBAO_LOCAL_API_KEY 或 data/keys.json），服务拒绝启动。');
+  process.exit(1);
+}
+
+const rateBuckets = new Map();
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function rateLimited(req) {
+  if (!PUBLIC_MODE || !Number.isFinite(PUBLIC_RPM) || PUBLIC_RPM <= 0) return false;
+  const ip = clientIp(req);
+  const now = Date.now();
+  let bucket = rateBuckets.get(ip);
+  if (!bucket || now - bucket.start >= 60_000) {
+    bucket = { start: now, count: 0 };
+    rateBuckets.set(ip, bucket);
+    if (rateBuckets.size > 1000) rateBuckets.clear();
+  }
+  bucket.count += 1;
+  return bucket.count > PUBLIC_RPM;
+}
+
 // Serialize CLI invocations: the account generally has one active CLI instance.
 let queue = Promise.resolve();
 function enqueue(task) {
   const run = queue.then(task, task);
   queue = run.catch(() => {});
   return run;
+}
+
+// In a packaged build process.execPath is our own exe, which cannot host
+// another script, so locate the real node.exe used by the global npm install.
+function resolveNodeBinary() {
+  if (process.env.DOUBAO_NODE) return process.env.DOUBAO_NODE;
+  if (!IS_SEA) return process.execPath;
+  const { execFileSync } = require('node:child_process');
+  try {
+    const out = execFileSync('where.exe', ['node.exe'], { encoding: 'utf8', windowsHide: true });
+    const found = out.split(/\r?\n/).map((line) => line.trim()).find((line) => line && fs.existsSync(line));
+    if (found) return found;
+  } catch {
+    // `where` unavailable or node not on PATH, try the default install path.
+  }
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  const fallback = path.join(programFiles, 'nodejs', 'node.exe');
+  return fs.existsSync(fallback) ? fallback : null;
+}
+
+function quoteShellArg(value) {
+  return /[\s"&|<>^]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
+}
+
+// A missing CLI must read as a setup problem, not as a raw "spawn EINVAL".
+function cliLaunchError(error) {
+  const code = error && error.code;
+  if (code === 'ENOENT' || code === 'EACCES' || code === 'EINVAL') {
+    return Object.assign(
+      new Error('未找到豆包 CLI：请先执行 npm install -g "@bytedance/doubao-cli" 并完成 doubao login，然后重启本服务'),
+      { status: 503, cause: error },
+    );
+  }
+  return Object.assign(error, { status: error.status || 502 });
+}
+
+function cliAvailable() {
+  try {
+    if (CLI.shell) {
+      const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+      return fs.existsSync(path.join(base, 'npm', 'doubao.cmd')) || fs.existsSync(path.join(base, 'npm', 'doubao.ps1'));
+    }
+    return fs.existsSync(CLI.command);
+  } catch {
+    return false;
+  }
+}
+
+// On Windows spawn() throws synchronously for an unusable command path, so the
+// async 'error' handler alone never sees a missing CLI.
+function startCli(args, options) {
+  try {
+    return spawn(CLI.command, args, options);
+  } catch (error) {
+    throw cliLaunchError(error);
+  }
 }
 
 function resolveCli() {
@@ -124,8 +251,13 @@ function resolveCli() {
   // the launcher directly avoids cmd.exe quoting problems.
   const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
   const launcher = path.join(base, 'npm', 'node_modules', '@bytedance', 'doubao-cli', 'scripts', 'run.cjs');
-  if (fs.existsSync(launcher)) return { command: process.execPath, prefixArgs: [launcher], shell: false };
-  return { command: 'doubao.cmd', prefixArgs: [], shell: true };
+  if (fs.existsSync(launcher)) {
+    const nodeBin = resolveNodeBinary();
+    if (nodeBin) return { command: nodeBin, prefixArgs: [launcher], shell: false };
+    // No node.exe visible: fall back to running the shim through the shell.
+    return { command: launcher, prefixArgs: [], shell: false };
+  }
+  return { command: 'doubao.cmd', prefixArgs: [], shell: true, quoteArgs: true };
 }
 
 const CLI = resolveCli();
@@ -171,13 +303,25 @@ function textFrom(value) {
   return '';
 }
 
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
 function authorized(req) {
   const keys = validKeys();
-  if (!keys.length) return true;
+  if (!keys.length) return !PUBLIC_MODE;
   const header = req.headers.authorization || '';
   const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
   const provided = bearer || req.headers['x-api-key'] || '';
-  return keys.includes(provided);
+  const ok = keys.some((key) => safeEqual(key, provided));
+  // 临时诊断日志：定位客户端实际发送的鉴权头（排查 401 用，确认后可移除）
+  if (process.env.DOUBAO_AUTH_DEBUG === '1') {
+    const mask = (v) => (v ? `${v.slice(0, 14)}…(len=${v.length})` : 'none');
+    console.log(`[auth] ${req.method} ${req.url} ua="${(req.headers['user-agent'] || '').slice(0, 50)}" auth="${mask(header)}" x-api-key="${mask(req.headers['x-api-key'])}" match=${ok}`);
+  }
+  return ok;
 }
 
 function readBody(req) {
@@ -248,8 +392,9 @@ function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
       return reject(error);
     }
 
-    const args = [...CLI.prefixArgs, ...buildArgs({ cwd, format, model, effort, sessionId })];
-    const child = spawn(CLI.command, args, {
+    const cliArgs = [...CLI.prefixArgs, ...buildArgs({ cwd, format, model, effort, sessionId })];
+    const args = CLI.quoteArgs ? cliArgs.map(quoteShellArg) : cliArgs;
+    const child = startCli(args, {
       cwd,
       stdio: [fd, 'pipe', 'pipe'],
       shell: CLI.shell,
@@ -295,7 +440,7 @@ function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
     });
-    child.on('error', (error) => finish(Object.assign(error, { status: 502 })));
+    child.on('error', (error) => finish(cliLaunchError(error)));
     child.on('close', (code) => {
       if (onLine && stdout.trim()) {
         const obj = jsonLine(stdout);
@@ -310,13 +455,24 @@ function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
   });
 }
 
+function baseHeaders(extra = {}) {
+  const headers = {
+    'X-Content-Type-Options': 'nosniff',
+    ...extra,
+  };
+  // In public mode we deliberately do not enable wildcard CORS. Public API
+  // clients are expected to be server-side; browser callers need an explicit
+  // reverse-proxy origin policy instead.
+  if (!PUBLIC_MODE) headers['Access-Control-Allow-Origin'] = '*';
+  return headers;
+}
+
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
-  res.writeHead(status, {
+  res.writeHead(status, baseHeaders({
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(payload),
-    'Access-Control-Allow-Origin': '*',
-  });
+  }));
   res.end(payload);
 }
 
@@ -342,19 +498,19 @@ function completionId() {
 }
 
 async function handleCompletion(req, res, body) {
-  const cwd = validateCwd(body.doubao_cwd || req.headers['x-doubao-cwd']);
+  // Never let a remote caller choose where the local CLI runs.
+  const cwd = validateCwd(PUBLIC_MODE ? DEFAULT_CWD : (body.doubao_cwd || req.headers['x-doubao-cwd']));
   const prompt = messagesToPrompt(body.messages);
   const model = body.model && body.model !== 'auto' ? body.model : DEFAULT_MODEL;
   const effort = body.doubao_effort || DEFAULT_EFFORT;
   const sessionId = body.doubao_session_id || req.headers['x-doubao-session-id'] || '';
 
   if (body.stream === true) {
-    res.writeHead(200, {
+    res.writeHead(200, baseHeaders({
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
-      'Access-Control-Allow-Origin': '*',
-    });
+    }));
     const id = completionId();
     const created = Math.floor(Date.now() / 1000);
     const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
@@ -459,7 +615,8 @@ async function handleModels(req, res) {
 
 function runSimple(args, label) {
   return new Promise((resolve, reject) => {
-    const child = spawn(CLI.command, [...CLI.prefixArgs, ...args], {
+    const cliArgs = [...CLI.prefixArgs, ...args];
+    const child = startCli(CLI.quoteArgs ? cliArgs.map(quoteShellArg) : cliArgs, {
       cwd: DEFAULT_CWD,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: CLI.shell,
@@ -471,7 +628,7 @@ function runSimple(args, label) {
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', reject);
+    child.on('error', (error) => reject(cliLaunchError(error)));
     child.on('close', (code) => {
       if (code !== 0) return reject(new Error(stderr.trim() || `${label || 'CLI'} 退出码 ${code}`));
       resolve({ stdout, stderr, code });
@@ -509,27 +666,46 @@ function openBrowser(url) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
+  // Public mode: the web console and key-management endpoints are local-only
+  // features. Disabling them outright means a proxy misconfiguration cannot
+  // leak keys or hand out control of the local CLI.
+  if (PUBLIC_MODE && (url.pathname === '/' || url.pathname === '/api' || url.pathname.startsWith('/api/'))) {
+    return sendJson(res, 404, { error: { message: '未找到接口', type: 'not_found' } });
+  }
+
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
+    if (PUBLIC_MODE) {
+      res.writeHead(204);
+      return res.end();
+    }
+    res.writeHead(204, baseHeaders({
       'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-Doubao-Cwd, X-Doubao-Session-Id',
       'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-    });
+    }));
     return res.end();
   }
 
   if ((url.pathname === '/v1' || url.pathname === '/v1/') && req.method === 'GET') {
+    if (PUBLIC_MODE) return sendJson(res, 404, { error: { message: '未找到接口', type: 'not_found' } });
     res.writeHead(302, { Location: '/' });
     return res.end();
   }
 
-  if (url.pathname.startsWith('/v1/') && !authorized(req)) {
-    return sendJson(res, 401, { error: { message: 'API Key 无效', type: 'invalid_api_key' } });
+  if (url.pathname.startsWith('/v1/')) {
+    // 本地模式（非 PUBLIC_MODE）默认完全免鉴权，与 Ollama / LM Studio 一致，
+    // 任何客户端不填 API Key 也能直连。PUBLIC_MODE=1 或 DOUBAO_REQUIRE_AUTH=1
+    // 时仍然强制校验，防止公网暴露后被人白用。
+    if (REQUIRE_AUTH && !authorized(req)) {
+      return sendJson(res, 401, { error: { message: 'API Key 无效', type: 'invalid_api_key' } });
+    }
+    if (rateLimited(req)) {
+      return sendJson(res, 429, { error: { message: '请求过于频繁', type: 'rate_limited' } });
+    }
   }
 
   try {
     if (url.pathname === '/' && req.method === 'GET') {
-      const html = fs.readFileSync(INDEX_FILE, 'utf8');
+      const html = readIndexHtml();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(html);
     }
@@ -642,6 +818,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (url.pathname === '/health' && req.method === 'GET') {
+      if (PUBLIC_MODE) return sendJson(res, 200, { ok: true });
       return sendJson(res, 200, {
         ok: true,
         cli: CLI.command,
@@ -666,12 +843,24 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   const displayHost = HOST === '0.0.0.0' ? '127.0.0.1' : HOST;
   const address = `http://${displayHost}:${PORT}`;
-  console.log('豆包本地 API 已启动');
+  console.log(PUBLIC_MODE ? '豆包本地 API 已启动（PUBLIC_MODE 严格模式）' : '豆包本地 API 已启动');
   console.log(`API 地址：${address}/v1`);
-  console.log(`控制台页面：${address}/`);
+  if (PUBLIC_MODE) {
+    console.log('管理接口与网页控制台已禁用；请只通过 HTTPS 反向代理暴露 /v1/*。');
+    console.log(`限流：每 IP 每分钟 ${PUBLIC_RPM > 0 ? PUBLIC_RPM : '不限'} 次；CLI 超时：${TIMEOUT_MS} ms`);
+  } else {
+    console.log(`控制台页面：${address}/`);
+  }
   console.log(`工作目录：${DEFAULT_CWD}`);
   console.log(`CLI：${CLI.command}${CLI.prefixArgs.length ? ' ' + CLI.prefixArgs[0] : ''}`);
-  if (currentApiKey()) {
+  if (!cliAvailable()) {
+    console.warn('警告：未检测到豆包 CLI。服务仍会启动，但 /v1/* 对话请求会失败。');
+    console.warn('      请执行 npm install -g "@bytedance/doubao-cli" 并 doubao login，然后重启。');
+  }
+  if (!REQUIRE_AUTH) {
+    console.log('本地模式：/v1/* 免鉴权（要开启鉴权请设 DOUBAO_REQUIRE_AUTH=1 或 PUBLIC_MODE=1）');
+    if (currentApiKey()) console.log(`已保存 API Key ${validKeys().length} 个（当前不校验）`);
+  } else if (currentApiKey()) {
     console.log(`已启用 API Key 鉴权（来源：${apiKeySource()}，有效密钥 ${validKeys().length} 个）`);
   } else {
     console.log('未设置 API Key，/v1/* 无需鉴权');
@@ -681,3 +870,19 @@ server.listen(PORT, HOST, () => {
 
 process.on('SIGINT', () => server.close(() => process.exit(0)));
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
+
+// A packaged exe is usually started by double-click, so a startup failure must
+// not close the console window before the message can be read.
+server.on('error', (error) => {
+  const hint = error && error.code === 'EADDRINUSE'
+    ? `端口 ${PORT} 已被占用：可能已有一个实例在运行，或改用 PORT=其他端口 启动。`
+    : `启动失败：${error && error.message ? error.message : error}`;
+  console.error(hint);
+  if (IS_SEA && process.stdin.isTTY) {
+    console.error('按回车键关闭窗口…');
+    process.stdin.resume();
+    process.stdin.once('data', () => process.exit(1));
+    return;
+  }
+  process.exit(1);
+});

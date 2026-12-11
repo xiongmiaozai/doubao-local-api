@@ -19,6 +19,39 @@ node server.js
 默认 **API 地址（OpenAI SDK 的 `baseURL`）**：`http://127.0.0.1:8787/v1`
 控制台页面：`http://127.0.0.1:8787/`（直接打开 `/v1` 会跳转到这里）
 
+## 打包成单个 exe
+
+用 Node 官方的 SEA（Single Executable Application）能力，把 `server.js`、网页控制台和 Node 运行时打进一个 exe，双击即可运行：
+
+```bash
+node build-exe.js          # 或双击 build-exe.cmd
+```
+
+产物是 `dist/doubao-api.exe`（约 83 MB，Windows x64）。首次运行需要联网下载一次 `postject` 用于注入。
+
+- exe **自带 Node 运行时**，目标机器无需安装 Node.js 即可启动服务
+- 网页控制台（`public/index.html`）已内嵌，删掉 `public/` 目录也能打开控制台
+- 数据目录跟着 exe 走：首次启动会在 **exe 同目录**创建 `data/keys.json`。想沿用旧密钥，把原来的 `data/` 拷到 exe 旁边即可
+- 环境变量用法与源码运行完全一致：`set PORT=9000 && doubao-api.exe`；双击则使用默认 `127.0.0.1:8787` 并自动打开控制台
+
+**仍需单独准备的部分**：豆包 CLI 不在 exe 里。目标机器要先 `npm install -g '@bytedance/doubao-cli'` 并 `doubao login` 完成登录，而且 CLI 自身是 Node 程序，`PATH` 里必须有 `node.exe`（打包版启动时会用 `where node.exe` 自动定位；也可用 `DOUBAO_NODE` 指定）。
+
+### 能不能只把 dist 文件夹发给别人用？
+
+不能直接可用。`dist/` 里只有**服务本体**，缺两样东西：
+
+| 依赖 | 在哪 | 能否随文件夹带走 |
+|---|---|---|
+| 服务 + 网页控制台 + Node 运行时 | `dist/doubao-api.exe`（83 MB） | 能 |
+| 豆包 CLI（`@bytedance/doubao-cli`） | 全局 npm 目录，本体在 `%LOCALAPPDATA%\doubao_cli`（约 1.5 GB） | 不宜：体积太大，且随 CLI 更新失效 |
+| 豆包账号登录态 | `%LOCALAPPDATA%\doubao_cli`（与账号/设备绑定） | 不能：复制登录态等于共享账号，也有安全风险 |
+
+所以对方机器至少要满足：装了 Node.js → 装了豆包 CLI → 用自己的账号 `doubao login`。三条齐了，双击 exe 就能用；缺 CLI 时服务仍能启动、控制台能打开，但对话接口会返回明确提示「未找到豆包 CLI」。启动日志里也会打印同样的警告。
+
+如果你的目标是「对方什么都不装」，正确的做法不是在 exe 里塞 CLI，而是把这套服务部署在**你自己的机器**上（见下面「公网部署」），让对方拿 API 地址和密钥调你的接口。
+
+exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选择“仍要运行”即可。SEA 只是把 JS 打进二进制，源码可被提取，不要把密钥写进代码。
+
 ## 网页控制台
 
 启动时会**自动打开浏览器**访问 `http://127.0.0.1:8787/`（不想自动打开可设 `NO_BROWSER=1`）。页面提供：
@@ -53,9 +86,13 @@ node server.js
 | `DOUBAO_EFFORT` | 空 | 推理强度：`none/minimal/low/medium/high/xhigh/max` |
 | `DOUBAO_PERMISSION_MODE` | `ask_risky` | 权限模式；API 无法回答交互式审批，信任环境可设 `always_allow` |
 | `DOUBAO_LOCAL_API_KEY` | 空 | 设置后由环境变量管理一个只读密钥，网页不可修改；不设置则可在网页中生成多个密钥，保存在 `data/keys.json` |
-| `NO_BROWSER` | `0` | 设为 `1` 时启动不自动打开网页 |
+| `PUBLIC_MODE` | `0` | 设为 `1` 启用公网严格模式：强制 API Key、禁用网页控制台和全部 `/api/*` 管理接口、忽略客户端指定的工作目录、关闭通配 CORS、限流、缩短超时、健康检查只返回 `{"ok":true}` |
+| `DOUBAO_PUBLIC_RPM` | `20` | 公网模式下每 IP 每分钟允许的请求数；设为 `0` 表示不限流（不推荐） |
+| `DOUBAO_TRUST_PROXY` | `0` | 设为 `1` 时信任反向代理传来的 `X-Forwarded-For` 用于限流；只有在确认请求必经你自己的代理时才开启 |
+| `NO_BROWSER` | `0` | 设为 `1` 时启动不自动打开网页；`PUBLIC_MODE=1` 时自动视为 `1` |
 | `DOUBAO_TIMEOUT_MS` | `600000` | 单次任务超时 |
 | `DOUBAO_CLI` | 自动 | 手动指定 CLI 命令路径 |
+| `DOUBAO_NODE` | 自动 | 打包成 exe 后，手动指定用来运行豆包 CLI 的 `node.exe` 路径 |
 
 ## 接口
 
@@ -128,6 +165,65 @@ DOUBAO_MODEL=person-deepseek-v4-1-flash-261017 node server.js
 ```
 
 模型 ID 会随账号和 CLI 版本变化，以 `/v1/models` 实际返回为准。名称（如 `DeepSeek V4 Pro`）也可作为 `--model` 值，前提是能唯一匹配。
+
+## 公网部署（重要）
+
+默认配置只适合本机。要对外提供 API，请按下面方式部署，**不要把服务直接裸奔在公网上**：
+
+1. 必须设置 `PUBLIC_MODE=1` 和 `DOUBAO_LOCAL_API_KEY`（或先在本机网页里生成密钥）。没有密钥时服务会拒绝启动。
+2. 服务继续监听 `127.0.0.1`，由同机反向代理负责 HTTPS 和公网入口。只有代理在另一台机器时才设置 `HOST=0.0.0.0`，并用防火墙只允许代理 IP 访问该端口。
+3. 反向代理**只**放行 `/v1/chat/completions`、`/v1/models` 和 `/health`；`/`、`/api/*` 一律拒绝。即使 `PUBLIC_MODE=1` 已在应用层禁用它们，代理层再挡一道更稳妥。
+
+Nginx 示例：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name api.example.com;
+    ssl_certificate     /path/fullchain.pem;
+    ssl_certificate_key /path/privkey.pem;
+
+    client_max_body_size 2m;
+    location /v1/ {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+    location = /health { proxy_pass http://127.0.0.1:8787/health; }
+    location / { return 404; }
+}
+```
+
+Caddy 示例：
+
+```caddyfile
+api.example.com {
+    reverse_proxy /v1/* 127.0.0.1:8787
+    reverse_proxy /health 127.0.0.1:8787
+    respond /api/* 404
+    respond / 404
+}
+```
+
+启动示例：
+
+```bash
+PUBLIC_MODE=1 DOUBAO_LOCAL_API_KEY='你的长随机密钥' NO_BROWSER=1 node server.js
+```
+
+调用示例：
+
+```bash
+curl https://api.example.com/v1/chat/completions \
+  -H "Authorization: Bearer 你的长随机密钥" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"你好"}]}'
+```
+
+公网模式的额外限制：客户端不能再通过 `doubao_cwd` / `X-Doubao-Cwd` 选择工作目录；公网模式不发送任何 CORS 头，浏览器跨域调用需要你自己在代理层配置；默认每 IP 每分钟 20 次，超出返回 429；`DOUBAO_TIMEOUT_MS` 默认缩短为 120 秒。
+
+安全提醒：这个服务背后是你本机已登录的豆包 CLI 账号，本质上仍是单人/小团队工具。公开前请确认账号额度、CLI 权限模式和日志脱敏都能接受，不要把它当成多租户公共服务。
 
 ## 实现说明
 
