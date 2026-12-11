@@ -37,8 +37,16 @@ const PERMISSION_MODE = process.env.DOUBAO_PERMISSION_MODE || 'ask_risky';
 const TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_TIMEOUT_MS || (PUBLIC_MODE ? '120000' : '600000'), 10);
 const DEFAULT_CWD = path.resolve(process.env.DOUBAO_WORKDIR || process.cwd());
 const DATA_DIR = path.join(BASE_DIR, 'data');
-const KEYS_FILE = path.join(DATA_DIR, 'keys.json');
-const LEGACY_KEY_FILE = path.join(DATA_DIR, 'api-key.txt');
+// 密钥库固定在用户目录下，源码运行与打包 exe 共用同一份。
+// 之前它跟着 BASE_DIR 走，换个启动方式就等于换了一套密钥（401 的根源）。
+const KEY_HOME = process.env.DOUBAO_DATA_DIR || path.join(os.homedir(), '.doubao-local-api');
+const KEYS_FILE = path.join(KEY_HOME, 'keys.json');
+const LEGACY_KEY_FILE = path.join(KEY_HOME, 'api-key.txt');
+// 历史密钥文件位置：exe 同目录 data/、仓库根 data/。首次启动合并迁移一次。
+const LEGACY_KEYS_FILES = [
+  path.join(DATA_DIR, 'keys.json'),
+  path.join(BASE_DIR, '..', 'data', 'keys.json'),
+];
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
@@ -91,21 +99,61 @@ function publicKeyEntry(entry) {
   return { ...entry };
 }
 
+// 密钥文件的外部修改时间。手工改过 keys.json 后，靠它触发重新加载，
+// 否则下一次「生成/删除密钥」会用内存快照把外部改动整份覆盖掉。
+let keysFileMtime = 0;
+
+function keysFileStamp() {
+  try {
+    return fs.statSync(KEYS_FILE).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function readKeyStoreFile(file) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (parsed && Array.isArray(parsed.keys)) {
+      return {
+        keys: parsed.keys.filter((k) => k && typeof k.key === 'string' && k.key).map(normalizeKeyEntry),
+        activeId: typeof parsed.activeId === 'string' ? parsed.activeId : '',
+      };
+    }
+  } catch {
+    // 文件缺失或不是合法 JSON：当作没有
+  }
+  return null;
+}
+
 function saveKeyStore() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(path.dirname(KEYS_FILE), { recursive: true });
   fs.writeFileSync(KEYS_FILE, JSON.stringify(keyStore, null, 2), { encoding: 'utf8', mode: 0o600 });
+  keysFileMtime = keysFileStamp();
 }
 
 function loadKeyStore() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    if (fs.existsSync(KEYS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8'));
-      if (parsed && Array.isArray(parsed.keys)) {
-        keyStore = {
-          keys: parsed.keys.filter((k) => k && typeof k.key === 'string' && k.key).map(normalizeKeyEntry),
-          activeId: typeof parsed.activeId === 'string' ? parsed.activeId : '',
-        };
+    fs.mkdirSync(path.dirname(KEYS_FILE), { recursive: true });
+    const current = readKeyStoreFile(KEYS_FILE);
+    if (current) {
+      keyStore = current;
+    } else {
+      // 新位置还没有密钥库：把历史目录里的密钥一次性合并过来，避免“密钥消失”。
+      const merged = { keys: [], activeId: '' };
+      for (const legacyFile of LEGACY_KEYS_FILES) {
+        if (path.resolve(legacyFile) === path.resolve(KEYS_FILE)) continue;
+        const old = readKeyStoreFile(legacyFile);
+        if (!old) continue;
+        for (const entry of old.keys) {
+          if (!merged.keys.some((k) => k.key === entry.key)) merged.keys.push(entry);
+        }
+        if (!merged.activeId) merged.activeId = old.activeId;
+      }
+      if (merged.keys.length) {
+        keyStore = merged;
+        saveKeyStore();
+        console.log(`已合并历史密钥到 ${KEYS_FILE}（共 ${merged.keys.length} 个）`);
       }
     }
     // One-time migration from the old single-key file.
@@ -119,11 +167,29 @@ function loadKeyStore() {
       }
       try { fs.rmSync(LEGACY_KEY_FILE, { force: true }); } catch { /* keep going */ }
     }
-    if (!keyStore.activeId && keyStore.keys.length) keyStore.activeId = keyStore.keys[0].id;
+    // activeId 指向已删除/已禁用的密钥时自动纠正，避免 currentApiKey() 静默变空。
+    if (keyStore.activeId) {
+      const active = keyStore.keys.find((k) => k.id === keyStore.activeId);
+      if (!active || !active.enabled) {
+        const fallback = keyStore.keys.find((k) => k.enabled);
+        keyStore.activeId = fallback ? fallback.id : '';
+      }
+    }
+    if (!keyStore.activeId && keyStore.keys.length) {
+      const fallback = keyStore.keys.find((k) => k.enabled);
+      if (fallback) keyStore.activeId = fallback.id;
+    }
   } catch (error) {
     console.error(`读取密钥存储失败：${error.message}`);
     keyStore = { keys: [], activeId: '' };
   }
+  keysFileMtime = keysFileStamp();
+}
+
+// 外部（编辑器 / 脚本 / 另一个实例）改过 keys.json 时重新加载。
+function reloadKeyStoreIfChanged() {
+  const stamp = keysFileStamp();
+  if (stamp && stamp !== keysFileMtime) loadKeyStore();
 }
 
 loadKeyStore();
@@ -311,7 +377,11 @@ function safeEqual(a, b) {
 
 function authorized(req) {
   const keys = validKeys();
-  if (!keys.length) return !PUBLIC_MODE;
+  if (!keys.length) {
+    // 一把密钥都没配置过 → 本地放行。配置过但全部被禁用 → 拒绝：
+    // 旧写法这里返回 !PUBLIC_MODE，等于「关掉所有密钥 = 完全放开」，逻辑是反的。
+    return !PUBLIC_MODE && keyStore.keys.length === 0;
+  }
   const header = req.headers.authorization || '';
   const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
   const provided = bearer || req.headers['x-api-key'] || '';
@@ -666,6 +736,32 @@ function openBrowser(url) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
+  // 密钥文件被外部改过（手工编辑 / 另一个实例写入）时先重新加载，
+  // 否则接下来的「生成/删除密钥」会用旧的内存快照覆盖外部改动。
+  if (url.pathname.startsWith('/api') || url.pathname.startsWith('/v1')) {
+    reloadKeyStoreIfChanged();
+  }
+
+  // /api/* 会明文返回密钥，必须挡住跨站请求：浏览器跨源 fetch 一定带 Origin，
+  // 而同源访问（直接打开控制台）不带。仅本机地址放行。
+  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+    const origin = req.headers.origin;
+    if (origin) {
+      let sameLocal = false;
+      try {
+        const parsedOrigin = new URL(origin);
+        const host = parsedOrigin.hostname;
+        const localHosts = ['127.0.0.1', 'localhost', '::1', '[::1]'];
+        sameLocal = localHosts.includes(host) && (!parsedOrigin.port || Number(parsedOrigin.port) === PORT);
+      } catch {
+        sameLocal = false;
+      }
+      if (!sameLocal) {
+        return sendJson(res, 403, { error: { message: '拒绝跨站访问管理接口', type: 'forbidden_origin' } });
+      }
+    }
+  }
+
   // Public mode: the web console and key-management endpoints are local-only
   // features. Disabling them outright means a proxy misconfiguration cannot
   // leak keys or hand out control of the local CLI.
@@ -725,6 +821,8 @@ const server = http.createServer(async (req, res) => {
         key_source: apiKeySource(),
         key_count: keyStore.keys.length,
         active_key_id: keyStore.activeId,
+        key_file: KEYS_FILE,
+        auth_required: REQUIRE_AUTH,
         permission_mode: PERMISSION_MODE,
       });
     }
