@@ -41,12 +41,16 @@ const NO_BROWSER = process.env.NO_BROWSER === '1' || PUBLIC_MODE;
 const DEFAULT_MODEL = process.env.DOUBAO_MODEL || '';
 const DEFAULT_EFFORT = process.env.DOUBAO_EFFORT || '';
 const PERMISSION_MODE = process.env.DOUBAO_PERMISSION_MODE || 'ask_risky';
-const TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_TIMEOUT_MS || (PUBLIC_MODE ? '120000' : '600000'), 10);
-// 轻量命令（列模型、查登录态）单独设短超时：它们不该因为一个卡住的对话等上十分钟。
-const SIMPLE_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_SIMPLE_TIMEOUT_MS || '45000', 10);
-// 流式请求连续这么久没有任何输出，判定上游卡死并主动中止。
-// 没有这一层的话，一个挂住的 CLI 要占满 TIMEOUT_MS 才释放队列。
-const STREAM_IDLE_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_STREAM_IDLE_MS || '120000', 10);
+// 超时默认全部关闭（0 = 不限制），请求会一直跑到上游自己结束。
+// 代价：CLI 卡死时会一直占着该 provider 的队列，只能靠控制台「重启」清理。
+// 需要时可以用环境变量重新打开：
+//   DOUBAO_TIMEOUT_MS=600000        单次对话总上限
+//   DOUBAO_SIMPLE_TIMEOUT_MS=45000  列模型/查登录态这类轻量命令上限
+//   DOUBAO_STREAM_IDLE_MS=120000    流式请求连续无输出多久算卡死
+const TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_TIMEOUT_MS || '0', 10);
+// 没有这一层的话，一个挂住的 CLI 会一直占着队列直到进程被重启。
+const SIMPLE_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_SIMPLE_TIMEOUT_MS || '0', 10);
+const STREAM_IDLE_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_STREAM_IDLE_MS || '0', 10);
 const DEFAULT_CWD = path.resolve(process.env.DOUBAO_WORKDIR || process.cwd());
 const DATA_DIR = path.join(BASE_DIR, 'data');
 // 密钥库固定在用户目录下，源码运行与打包 exe 共用同一份。
@@ -62,7 +66,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 const STARTED_AT = Date.now();
 
 // 服务运行开关。控制台的「停止服务」是软停止：进程保留、页面继续可用，
@@ -330,18 +334,35 @@ function rateLimited(req) {
 // 每个 provider 一条串行队列：同一个 CLI 的账号一般只有一个活跃实例，
 // 但不同 provider 是各自独立的子进程，不该互相堵住。
 const queues = new Map();
-function enqueueFor(key, task) {
+// 超时全部关掉之后，这里是唯一能看出「有请求卡了多久」的地方。
+// /api/stats 会把它暴露出来，控制台据此判断要不要手动重启。
+const runningTasks = new Map();
+
+function enqueueFor(key, task, label = '') {
   const queuedAt = Date.now();
   const prev = queues.get(key) || Promise.resolve();
   const wrapped = () => {
     const waited = Date.now() - queuedAt;
     // 排队超过 5 秒说明上游正忙（或卡住），打一条日志，否则前端只看到「没反应」。
     if (waited > 5000) console.warn(`上游 ${key} 排队 ${Math.round(waited / 1000)} 秒后才开始执行`);
-    return task();
+    runningTasks.set(key, { label, startedAt: Date.now(), waitedMs: waited });
+    return Promise.resolve()
+      .then(task)
+      .finally(() => runningTasks.delete(key));
   };
   const run = prev.then(wrapped, wrapped);
   queues.set(key, run.catch(() => {}));
   return run;
+}
+
+// 正在执行/排队的任务快照。elapsedMs 很大就说明这个上游卡住了。
+function runningSnapshot() {
+  return [...runningTasks.entries()].map(([providerId, item]) => ({
+    provider: providerId,
+    label: item.label,
+    elapsedMs: Date.now() - item.startedAt,
+    waitedMs: item.waitedMs,
+  }));
 }
 
 // In a packaged build process.execPath is our own exe, which cannot host
@@ -725,15 +746,17 @@ function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effo
       else resolve(value);
     };
 
-    timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 3000).unref();
-      finish(Object.assign(new Error(`${provider.label} 超时（${TIMEOUT_MS} ms）`), { status: 504 }));
-    }, TIMEOUT_MS);
+    if (TIMEOUT_MS > 0) {
+      timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        setTimeout(() => child.kill('SIGKILL'), 3000).unref();
+        finish(Object.assign(new Error(`${provider.label} 超时（${TIMEOUT_MS} ms）`), { status: 504 }));
+      }, TIMEOUT_MS);
+    }
 
     // 流式请求长时间收不到任何字节，说明上游把进程挂住了。
-    // 不主动中止的话，它要占满 TIMEOUT_MS 才释放 provider 队列，期间所有请求都在排队。
-    if (onLine) {
+    // 关掉以后卡死的进程会一直占着 provider 队列，直到服务被重启。
+    if (onLine && STREAM_IDLE_TIMEOUT_MS > 0) {
       idleTimer = setInterval(() => {
         if (settled || Date.now() - lastFrameAt < STREAM_IDLE_TIMEOUT_MS) return;
         child.kill('SIGTERM');
@@ -868,7 +891,7 @@ async function handleCompletion(req, res, body) {
             finalText = provider.frameText(obj) || finalText;
           }
         },
-      }));
+      }), 'chat·stream');
       if (!streamed && finalText) {
         streamed = finalText;
         send({
@@ -901,7 +924,7 @@ async function handleCompletion(req, res, body) {
     return;
   }
 
-  const output = await enqueueFor(provider.id, () => runCli({ provider, cwd, prompt, format: 'json', model, effort, sessionId }));
+  const output = await enqueueFor(provider.id, () => runCli({ provider, cwd, prompt, format: 'json', model, effort, sessionId }), 'chat');
   const frame = resultFrame(output.stdout);
   if (!frame) {
     throw Object.assign(new Error(`未能从 ${provider.label} 输出中解析结果：${output.stdout.slice(-500)}`), { status: 502 });
@@ -947,7 +970,7 @@ function refreshModels(provider) {
   if (modelRefreshing.has(provider.id)) return modelRefreshing.get(provider.id);
   const task = (async () => {
     try {
-      const raw = (await enqueueFor(provider.id, () => runModelList(provider))).stdout;
+      const raw = (await enqueueFor(provider.id, () => runModelList(provider), 'models')).stdout;
       let candidates = provider.parseModels(raw);
       if (!candidates.length && provider === defaultProvider() && DEFAULT_MODEL) candidates = [DEFAULT_MODEL];
       const data = normalizeModels(candidates, provider);
@@ -988,26 +1011,29 @@ function runSimple(provider, args, label, timeoutMs = SIMPLE_TIMEOUT_MS) {
     });
     let stdout = '';
     let stderr = '';
+    let timer = null;
     let settled = false;
 
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (error) reject(error);
       else resolve(value);
     };
 
-    // 没有超时的轻量命令会永久占住 provider 队列，这是「服务整体不可用」的直接原因。
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 2000).unref();
-      finish(Object.assign(
-        new Error(`${label || provider.label} 超时（${Math.round(timeoutMs / 1000)} 秒），已中止`),
-        { status: 504 },
-      ));
-    }, timeoutMs);
-    timer.unref();
+    // 默认不设上限（timeoutMs = 0）。关掉以后，卡住的命令会一直占着 provider 队列。
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+        finish(Object.assign(
+          new Error(`${label || provider.label} 超时（${Math.round(timeoutMs / 1000)} 秒），已中止`),
+          { status: 504 },
+        ));
+      }, timeoutMs);
+      timer.unref();
+    }
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -1286,6 +1312,15 @@ const server = http.createServer(async (req, res) => {
         modelCacheAgeMs: modelCache.has(defaultProvider().id)
           ? Date.now() - modelCache.get(defaultProvider().id).at
           : null,
+        // 超时全关时，这里就是判断「是不是卡住了」的唯一依据：
+        // running 里某个任务 elapsedMs 一路上涨不动，说明上游挂了，该重启了。
+        running: runningSnapshot(),
+        timeouts: {
+          chat_ms: TIMEOUT_MS,
+          simple_ms: SIMPLE_TIMEOUT_MS,
+          stream_idle_ms: STREAM_IDLE_TIMEOUT_MS,
+          unlimited: TIMEOUT_MS === 0 && SIMPLE_TIMEOUT_MS === 0 && STREAM_IDLE_TIMEOUT_MS === 0,
+        },
       });
     }
     if (url.pathname === '/api/logs' && req.method === 'GET') {
@@ -1386,7 +1421,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/cli-status' && req.method === 'GET') {
       try {
         const provider = defaultProvider();
-        const output = await enqueueFor(provider.id, () => runAuthStatus(provider));
+        const output = await enqueueFor(provider.id, () => runAuthStatus(provider), 'auth');
         return sendJson(res, 200, { ok: true, output: output.stdout.trim() || output.stderr.trim() });
       } catch (error) {
         return sendJson(res, 200, { ok: false, output: error.message });
@@ -1482,7 +1517,7 @@ function onListening() {
   console.log(`API 地址：${address}/v1`);
   if (PUBLIC_MODE) {
     console.log('管理接口与网页控制台已禁用；请只通过 HTTPS 反向代理暴露 /v1/*。');
-    console.log(`限流：每 IP 每分钟 ${PUBLIC_RPM > 0 ? PUBLIC_RPM : '不限'} 次；CLI 超时：${TIMEOUT_MS} ms`);
+    console.log(`限流：每 IP 每分钟 ${PUBLIC_RPM > 0 ? PUBLIC_RPM : '不限'} 次；CLI 超时：${TIMEOUT_MS > 0 ? `${TIMEOUT_MS} ms` : '不限制'}`);
   } else {
     console.log(`控制台页面：${address}/`);
   }
