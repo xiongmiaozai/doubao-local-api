@@ -57,7 +57,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.2.1';
+const VERSION = '1.3.0';
 const STARTED_AT = Date.now();
 
 // 服务运行开关。控制台的「停止服务」是软停止：进程保留、页面继续可用，
@@ -321,11 +321,13 @@ function rateLimited(req) {
   return bucket.count > PUBLIC_RPM;
 }
 
-// Serialize CLI invocations: the account generally has one active CLI instance.
-let queue = Promise.resolve();
-function enqueue(task) {
-  const run = queue.then(task, task);
-  queue = run.catch(() => {});
+// 每个 provider 一条串行队列：同一个 CLI 的账号一般只有一个活跃实例，
+// 但不同 provider 是各自独立的子进程，不该互相堵住。
+const queues = new Map();
+function enqueueFor(key, task) {
+  const prev = queues.get(key) || Promise.resolve();
+  const run = prev.then(task, task);
+  queues.set(key, run.catch(() => {}));
   return run;
 }
 
@@ -352,40 +354,53 @@ function quoteShellArg(value) {
 }
 
 // A missing CLI must read as a setup problem, not as a raw "spawn EINVAL".
-function cliLaunchError(error) {
+function cliLaunchError(provider, error) {
   const code = error && error.code;
   if (code === 'ENOENT' || code === 'EACCES' || code === 'EINVAL') {
-    return Object.assign(
-      new Error('未找到豆包 CLI：请先执行 npm install -g "@bytedance/doubao-cli" 并完成 doubao login，然后重启本服务'),
-      { status: 503, cause: error },
-    );
+    return Object.assign(new Error(provider.installHint), { status: 503, cause: error });
   }
   return Object.assign(error, { status: error.status || 502 });
 }
 
-function cliAvailable() {
-  try {
-    if (CLI.shell) {
-      const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-      return fs.existsSync(path.join(base, 'npm', 'doubao.cmd')) || fs.existsSync(path.join(base, 'npm', 'doubao.ps1'));
-    }
-    return fs.existsSync(CLI.command);
-  } catch {
-    return false;
-  }
-}
-
 // On Windows spawn() throws synchronously for an unusable command path, so the
 // async 'error' handler alone never sees a missing CLI.
-function startCli(args, options) {
+function spawnCli(provider, args, options) {
+  const bin = provider.bin();
+  if (!bin) throw Object.assign(new Error(provider.installHint), { status: 503 });
+  const full = bin.prefixArgs && bin.prefixArgs.length ? [...bin.prefixArgs, ...args] : args;
   try {
-    return spawn(CLI.command, args, options);
+    return spawn(bin.command, bin.quoteArgs ? full.map(quoteShellArg) : full, {
+      ...options,
+      shell: bin.shell,
+    });
   } catch (error) {
-    throw cliLaunchError(error);
+    throw cliLaunchError(provider, error);
   }
 }
 
-function resolveCli() {
+// ===========================================================================
+// Provider 抽象层
+//
+// 服务本体（/v1 路由、SSE 封装、鉴权、密钥库、限流、日志、生命周期）跟具体
+// 是哪个 CLI 无关。凡是强绑定某个 CLI 的东西，全部收敛成下面的一个对象：
+//
+//   id / label / installHint     路由前缀与展示信息
+//   bin()                        → { command, prefixArgs, shell, quoteArgs }
+//   available()                  → CLI 是否已安装
+//   chatArgs(ctx)                → 对话参数（prompt 走 stdin）
+//   parseLine(line)              → 单行 JSON 帧，非 JSON 返回 null
+//   deltaText(frame)             → 流式增量文本
+//   frameText(frame)             → 结果帧正文
+//   frameSessionId(frame)        → 会话 id（多轮 --resume 用）
+//   modelsArgs() / parseModels() → 列模型
+//   authArgs()                   → 检查登录态
+//
+// 新增一个 CLI = 往 PROVIDERS 里加一项，上层代码一行不用改。
+// 刻意保持单文件：SEA 单可执行文件不支持 require 相对模块。
+// ===========================================================================
+
+// 每个 provider 只探测一次可执行路径，进程内缓存（改环境变量需重启）。
+function doubaoBin() {
   const override = process.env.DOUBAO_CLI;
   if (override) return { command: override, prefixArgs: [], shell: false };
   if (process.platform !== 'win32') return { command: 'doubao', prefixArgs: [], shell: false };
@@ -403,7 +418,118 @@ function resolveCli() {
   return { command: 'doubao.cmd', prefixArgs: [], shell: true, quoteArgs: true };
 }
 
-const CLI = resolveCli();
+function doubaoAvailable(bin) {
+  try {
+    if (!bin) return false;
+    if (bin.shell) {
+      const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+      return fs.existsSync(path.join(base, 'npm', 'doubao.cmd'))
+        || fs.existsSync(path.join(base, 'npm', 'doubao.ps1'));
+    }
+    return path.isAbsolute(bin.command) ? fs.existsSync(bin.command) : true;
+  } catch {
+    return false;
+  }
+}
+
+const doubaoProvider = {
+  id: 'doubao',
+  label: '豆包 CLI',
+  ownedBy: 'doubao-cli',
+  installHint: '未找到豆包 CLI：请先执行 npm install -g "@bytedance/doubao-cli" 并完成 doubao login，然后重启本服务',
+
+  bin() {
+    if (!this._bin) this._bin = doubaoBin();
+    return this._bin;
+  },
+
+  available() {
+    return doubaoAvailable(this.bin());
+  },
+
+  // '-p -' 让 prompt 从 stdin 进入：长对话不会撞 Windows 命令行长度上限，
+  // 也免去引号转义。
+  chatArgs({ cwd, format, model, effort, sessionId }) {
+    const args = ['-C', cwd, '-p', '-', '--output-format', format];
+    if (model) args.push('--model', model);
+    if (effort) args.push('--effort', effort);
+    if (PERMISSION_MODE) args.push('--permission-mode', PERMISSION_MODE);
+    if (sessionId) args.push('--resume', sessionId);
+    return args;
+  },
+
+  parseLine(line) {
+    return jsonLine(line);
+  },
+
+  deltaText(frame) {
+    if (frame.type === 'stream_event' && frame.event && frame.event.type === 'content_block_delta') {
+      const delta = frame.event.delta || {};
+      return delta.text || delta.content || '';
+    }
+    return '';
+  },
+
+  frameText(frame) {
+    return textFrom(frame.result);
+  },
+
+  frameSessionId(frame) {
+    return typeof frame.session_id === 'string' ? frame.session_id : '';
+  },
+
+  modelsArgs() {
+    return ['model', 'list', '--output-format', 'json'];
+  },
+
+  parseModels(raw) {
+    for (const obj of collectJsonObjects(raw)) {
+      const list = obj.models || obj.data || (obj.result && obj.result.models) || obj.result;
+      if (Array.isArray(list) && list.length) return list;
+      if (Array.isArray(obj) && obj.length) return obj;
+    }
+    return [];
+  },
+
+  authArgs() {
+    return ['auth', 'status', '--verify'];
+  },
+};
+
+const PROVIDERS = { [doubaoProvider.id]: doubaoProvider };
+const DEFAULT_PROVIDER_ID = (process.env.DOUBAO_PROVIDER || 'doubao').toLowerCase();
+
+function defaultProvider() {
+  return PROVIDERS[DEFAULT_PROVIDER_ID] || doubaoProvider;
+}
+
+// model 支持 "provider/model" 走指定上游；没有前缀就走默认 provider，
+// 因此只传模型名的老客户端零改动。
+function routeModel(rawModel) {
+  const raw = typeof rawModel === 'string' ? rawModel.trim() : '';
+  const slash = raw.indexOf('/');
+  if (slash > 0) {
+    const provider = PROVIDERS[raw.slice(0, slash).toLowerCase()];
+    if (provider) return { provider, model: raw.slice(slash + 1) };
+  }
+  return { provider: defaultProvider(), model: raw };
+}
+
+// 控制台「上游」页用的状态快照。
+function providerStatus() {
+  const primary = defaultProvider().id;
+  return Object.values(PROVIDERS).map((provider) => {
+    const bin = provider.bin();
+    return {
+      id: provider.id,
+      label: provider.label,
+      command: bin ? bin.command : null,
+      available: provider.available(),
+      is_default: provider.id === primary,
+      install_hint: provider.installHint,
+    };
+  });
+}
 
 function jsonLine(line) {
   const cleaned = line.trim().replace(/^\[cli-chat\]\s*/, '');
@@ -546,16 +672,7 @@ function messagesToPrompt(messages) {
   }).join('\n\n');
 }
 
-function buildArgs({ cwd, format, model, effort, sessionId }) {
-  const args = ['-C', cwd, '-p', '-', '--output-format', format];
-  if (model) args.push('--model', model);
-  if (effort) args.push('--effort', effort);
-  if (PERMISSION_MODE) args.push('--permission-mode', PERMISSION_MODE);
-  if (sessionId) args.push('--resume', sessionId);
-  return args;
-}
-
-function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
+function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effort, sessionId, onLine }) {
   return new Promise((resolve, reject) => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'doubao-local-api-'));
     const promptFile = path.join(tempDir, 'prompt.txt');
@@ -568,12 +685,9 @@ function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
       return reject(error);
     }
 
-    const cliArgs = [...CLI.prefixArgs, ...buildArgs({ cwd, format, model, effort, sessionId })];
-    const args = CLI.quoteArgs ? cliArgs.map(quoteShellArg) : cliArgs;
-    const child = startCli(args, {
+    const child = spawnCli(provider, provider.chatArgs({ cwd, prompt, format, model, effort, sessionId }), {
       cwd,
       stdio: [fd, 'pipe', 'pipe'],
-      shell: CLI.shell,
       env: process.env,
     });
     fs.closeSync(fd);
@@ -598,7 +712,7 @@ function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
     timer = setTimeout(() => {
       child.kill('SIGTERM');
       setTimeout(() => child.kill('SIGKILL'), 3000).unref();
-      finish(Object.assign(new Error(`豆包 CLI 超时（${TIMEOUT_MS} ms）`), { status: 504 }));
+      finish(Object.assign(new Error(`${provider.label} 超时（${TIMEOUT_MS} ms）`), { status: 504 }));
     }, TIMEOUT_MS);
 
     child.stdout.setEncoding('utf8');
@@ -608,7 +722,7 @@ function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
       const parts = stdout.split(/\r?\n/);
       stdout = parts.pop();
       for (const part of parts) {
-        const obj = jsonLine(part);
+        const obj = provider.parseLine(part);
         if (obj) onLine(obj);
       }
     });
@@ -616,15 +730,15 @@ function runCli({ cwd, prompt, format, model, effort, sessionId, onLine }) {
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
     });
-    child.on('error', (error) => finish(cliLaunchError(error)));
+    child.on('error', (error) => finish(cliLaunchError(provider, error)));
     child.on('close', (code) => {
       if (onLine && stdout.trim()) {
-        const obj = jsonLine(stdout);
+        const obj = provider.parseLine(stdout);
         if (obj) onLine(obj);
       }
       if (code !== 0) {
         const detail = stderr.trim().slice(-2000) || stdout.trim().slice(-2000);
-        return finish(Object.assign(new Error(`豆包 CLI 退出码 ${code}${detail ? `：${detail}` : ''}`), { status: 502 }));
+        return finish(Object.assign(new Error(`${provider.label} 退出码 ${code}${detail ? `：${detail}` : ''}`), { status: 502 }));
       }
       finish(null, { stdout, stderr });
     });
@@ -677,9 +791,15 @@ async function handleCompletion(req, res, body) {
   // Never let a remote caller choose where the local CLI runs.
   const cwd = validateCwd(PUBLIC_MODE ? DEFAULT_CWD : (body.doubao_cwd || req.headers['x-doubao-cwd']));
   const prompt = messagesToPrompt(body.messages);
-  const model = body.model && body.model !== 'auto' ? body.model : DEFAULT_MODEL;
+  // model 可写成 "provider/model" 指定上游；不带前缀走默认 provider。
+  const routed = routeModel(body.model && body.model !== 'auto' ? body.model : DEFAULT_MODEL);
+  const provider = routed.provider;
+  const model = routed.model;
+  const sessionField = `${provider.id}_session_id`;
   const effort = body.doubao_effort || DEFAULT_EFFORT;
-  const sessionId = body.doubao_session_id || req.headers['x-doubao-session-id'] || '';
+  const rawSession = body[sessionField] || body.doubao_session_id || req.headers['x-doubao-session-id'] || '';
+  const sessionId = typeof rawSession === 'string' ? rawSession : '';
+  const modelLabel = model || provider.ownedBy;
 
   if (body.stream === true) {
     res.writeHead(200, baseHeaders({
@@ -691,7 +811,7 @@ async function handleCompletion(req, res, body) {
     const created = Math.floor(Date.now() / 1000);
     const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
     send({
-      id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+      id, object: 'chat.completion.chunk', created, model: modelLabel,
       choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
     });
 
@@ -699,44 +819,41 @@ async function handleCompletion(req, res, body) {
     let finalText = '';
     let session = sessionId;
     try {
-      const output = await enqueue(() => runCli({
-        cwd, prompt, format: 'stream-json', model, effort, sessionId,
+      const output = await enqueueFor(provider.id, () => runCli({
+        provider, cwd, prompt, format: 'stream-json', model, effort, sessionId,
         onLine: (obj) => {
-          if (obj.type === 'stream_event' && obj.event && obj.event.type === 'content_block_delta') {
-            const delta = obj.event.delta || {};
-            const text = delta.text || delta.content || '';
-            if (text) {
-              streamed += text;
-              send({
-                id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
-                choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
-              });
-            }
+          const delta = provider.deltaText(obj);
+          if (delta) {
+            streamed += delta;
+            send({
+              id, object: 'chat.completion.chunk', created, model: modelLabel,
+              choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
+            });
           }
           if (obj.type === 'result') {
-            session = obj.session_id || session;
-            finalText = textFrom(obj.result) || finalText;
+            session = provider.frameSessionId(obj) || session;
+            finalText = provider.frameText(obj) || finalText;
           }
         },
       }));
       if (!streamed && finalText) {
         streamed = finalText;
         send({
-          id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+          id, object: 'chat.completion.chunk', created, model: modelLabel,
           choices: [{ index: 0, delta: { content: finalText }, finish_reason: null }],
         });
       }
       const tail = {
-        id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+        id, object: 'chat.completion.chunk', created, model: modelLabel,
         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
       };
-      if (session) tail.doubao_session_id = session;
+      if (session) tail[sessionField] = session;
       send(tail);
       res.write('data: [DONE]\n\n');
       void output;
     } catch (error) {
       send({
-        id, object: 'chat.completion.chunk', created, model: model || 'doubao-cli',
+        id, object: 'chat.completion.chunk', created, model: modelLabel,
         choices: [{ index: 0, delta: { content: `\n[错误] ${error.message}` }, finish_reason: 'stop' }],
       });
       res.write('data: [DONE]\n\n');
@@ -745,65 +862,60 @@ async function handleCompletion(req, res, body) {
     return;
   }
 
-  const output = await enqueue(() => runCli({ cwd, prompt, format: 'json', model, effort, sessionId }));
+  const output = await enqueueFor(provider.id, () => runCli({ provider, cwd, prompt, format: 'json', model, effort, sessionId }));
   const frame = resultFrame(output.stdout);
   if (!frame) {
-    throw Object.assign(new Error(`未能从豆包 CLI 输出中解析结果：${output.stdout.slice(-500)}`), { status: 502 });
+    throw Object.assign(new Error(`未能从 ${provider.label} 输出中解析结果：${output.stdout.slice(-500)}`), { status: 502 });
   }
-  const content = textFrom(frame.result);
+  const content = provider.frameText(frame);
   const response = {
     id: completionId(),
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
-    model: model || frame.model || 'doubao-cli',
+    model: model || frame.model || provider.ownedBy,
     choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-    doubao_session_id: frame.session_id || sessionId || null,
   };
+  response[sessionField] = provider.frameSessionId(frame) || sessionId || null;
   sendJson(res, 200, response);
 }
 
 // 列模型每次都要起一次 CLI（几秒），短期缓存一下，控制台刷新不至于卡住。
+// 缓存按 provider 分开：不同上游的模型清单互不影响。
 const MODEL_CACHE_MS = 60_000;
-let modelCache = { at: 0, data: null };
+const modelCache = new Map();
 
-async function handleModels(req, res, forceRefresh = false) {
-  if (!forceRefresh && modelCache.data && Date.now() - modelCache.at < MODEL_CACHE_MS) {
-    return sendJson(res, 200, { object: 'list', data: modelCache.data });
+async function handleModels(req, res, forceRefresh = false, provider = defaultProvider()) {
+  const cached = modelCache.get(provider.id);
+  if (!forceRefresh && cached && cached.data && Date.now() - cached.at < MODEL_CACHE_MS) {
+    return sendJson(res, 200, { object: 'list', data: cached.data });
   }
-  const objects = collectJsonObjects((await enqueue(() => runModelList())).stdout);
-  let candidates = [];
-  for (const obj of objects) {
-    const list = obj.models || obj.data || (obj.result && obj.result.models) || obj.result;
-    if (Array.isArray(list)) candidates = list;
-    else if (Array.isArray(obj)) candidates = obj;
-    if (candidates.length) break;
-  }
-  if (!candidates.length && DEFAULT_MODEL) candidates = [DEFAULT_MODEL];
+  const raw = (await enqueueFor(provider.id, () => runModelList(provider))).stdout;
+  let candidates = provider.parseModels(raw);
+  if (!candidates.length && provider === defaultProvider() && DEFAULT_MODEL) candidates = [DEFAULT_MODEL];
   const data = candidates.map((item) => {
     const id = typeof item === 'string' ? item : item.id || item.name || item.model;
+    const isObject = typeof item === 'object' && item !== null;
     return {
       id,
       object: 'model',
       created: Math.floor(Date.now() / 1000),
-      owned_by: 'doubao-cli',
-      name: typeof item === 'object' && item !== null ? item.name : undefined,
-      is_default: typeof item === 'object' && item !== null ? item.is_default : undefined,
-      efforts: typeof item === 'object' && item !== null ? item.efforts : undefined,
-      default_effort: typeof item === 'object' && item !== null ? item.default_effort : undefined,
+      owned_by: provider.ownedBy,
+      name: isObject ? item.name : undefined,
+      is_default: isObject ? item.is_default : undefined,
+      efforts: isObject ? item.efforts : undefined,
+      default_effort: isObject ? item.default_effort : undefined,
     };
   }).filter((item) => item.id);
-  modelCache = { at: Date.now(), data };
+  modelCache.set(provider.id, { at: Date.now(), data });
   sendJson(res, 200, { object: 'list', data });
 }
 
-function runSimple(args, label) {
+function runSimple(provider, args, label) {
   return new Promise((resolve, reject) => {
-    const cliArgs = [...CLI.prefixArgs, ...args];
-    const child = startCli(CLI.quoteArgs ? cliArgs.map(quoteShellArg) : cliArgs, {
+    const child = spawnCli(provider, args, {
       cwd: DEFAULT_CWD,
       stdio: ['ignore', 'pipe', 'pipe'],
-      shell: CLI.shell,
       env: process.env,
     });
     let stdout = '';
@@ -812,20 +924,20 @@ function runSimple(args, label) {
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', (error) => reject(cliLaunchError(error)));
+    child.on('error', (error) => reject(cliLaunchError(provider, error)));
     child.on('close', (code) => {
-      if (code !== 0) return reject(new Error(stderr.trim() || `${label || 'CLI'} 退出码 ${code}`));
+      if (code !== 0) return reject(new Error(stderr.trim() || `${label || provider.label} 退出码 ${code}`));
       resolve({ stdout, stderr, code });
     });
   });
 }
 
-function runModelList() {
-  return runSimple(['model', 'list', '--output-format', 'json'], 'model list');
+function runModelList(provider) {
+  return runSimple(provider, provider.modelsArgs(), 'model list');
 }
 
-function runAuthStatus() {
-  return runSimple(['auth', 'status', '--verify'], 'auth status');
+function runAuthStatus(provider) {
+  return runSimple(provider, provider.authArgs(), 'auth status');
 }
 
 function openBrowser(url) {
@@ -999,7 +1111,9 @@ const server = http.createServer(async (req, res) => {
         chatUrl: `http://${displayHost}:${PORT}/v1/chat/completions`,
         modelsUrl: `http://${displayHost}:${PORT}/v1/models`,
         cwd: DEFAULT_CWD,
-        cli: CLI.command,
+        cli: (defaultProvider().bin() || {}).command || null,
+        provider: defaultProvider().id,
+        providers: providerStatus(),
         default_model: DEFAULT_MODEL || null,
         key_configured: Boolean(currentApiKey()),
         key_source: apiKeySource(),
@@ -1017,6 +1131,16 @@ const server = http.createServer(async (req, res) => {
         pid: process.pid,
         started_at: new Date(STARTED_AT).toISOString(),
         uptime_ms: Date.now() - STARTED_AT,
+      });
+    }
+
+    // 多上游：目前只有 doubao 一个 provider，接口先留好，
+    // 之后新增 CLI 只需往 PROVIDERS 里加一项，前端不用改。
+    if (url.pathname === '/api/providers' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        default_provider: defaultProvider().id,
+        providers: providerStatus(),
+        routing: 'model 支持 "provider/model" 前缀（如 doubao/pro），不带前缀走默认 provider',
       });
     }
 
@@ -1070,7 +1194,9 @@ const server = http.createServer(async (req, res) => {
         uptimeMs: Date.now() - STARTED_AT,
         startedAt: new Date(STARTED_AT).toISOString(),
         avgChatMs: avgMs,
-        modelCacheAgeMs: modelCache.at ? Date.now() - modelCache.at : null,
+        modelCacheAgeMs: modelCache.has(defaultProvider().id)
+          ? Date.now() - modelCache.get(defaultProvider().id).at
+          : null,
       });
     }
     if (url.pathname === '/api/logs' && req.method === 'GET') {
@@ -1170,7 +1296,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/cli-status' && req.method === 'GET') {
       try {
-        const output = await enqueue(() => runAuthStatus());
+        const provider = defaultProvider();
+        const output = await enqueueFor(provider.id, () => runAuthStatus(provider));
         return sendJson(res, 200, { ok: true, output: output.stdout.trim() || output.stderr.trim() });
       } catch (error) {
         return sendJson(res, 200, { ok: false, output: error.message });
@@ -1183,10 +1310,12 @@ const server = http.createServer(async (req, res) => {
         paused: !serviceRunning,
         version: VERSION,
         uptime_ms: Date.now() - STARTED_AT,
-        cli: CLI.command,
+        cli: (defaultProvider().bin() || {}).command || null,
+        provider: defaultProvider().id,
         cwd: DEFAULT_CWD,
         default_model: DEFAULT_MODEL || null,
         queue_serialized: true,
+        queue_mode: 'per-provider',
       });
     }
     if (url.pathname === '/v1/models' && req.method === 'GET') {
@@ -1259,10 +1388,12 @@ function onListening() {
     console.log(`控制台页面：${address}/`);
   }
   console.log(`工作目录：${DEFAULT_CWD}`);
-  console.log(`CLI：${CLI.command}${CLI.prefixArgs.length ? ' ' + CLI.prefixArgs[0] : ''}`);
-  if (!cliAvailable()) {
-    console.warn('警告：未检测到豆包 CLI。服务仍会启动，但 /v1/* 对话请求会失败。');
-    console.warn('      请执行 npm install -g "@bytedance/doubao-cli" 并 doubao login，然后重启。');
+  const primary = defaultProvider();
+  const bin = primary.bin();
+  console.log(`CLI：${bin ? bin.command : '(未安装)'}${bin && bin.prefixArgs.length ? ' ' + bin.prefixArgs[0] : ''}`);
+  if (!primary.available()) {
+    console.warn(`警告：未检测到 ${primary.label}。服务仍会启动，但 /v1/* 对话请求会失败。`);
+    console.warn(`      ${primary.installHint}`);
   }
   if (AUTH_MODE === 'local-bypass') {
     console.log(`鉴权策略：本机（127.0.0.1 / ::1）免鉴权，外部来源需带 API Key（有效密钥 ${validKeys().length} 个）`);

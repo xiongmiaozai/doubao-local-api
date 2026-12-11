@@ -171,6 +171,80 @@ set HOST=0.0.0.0 && doubao-api.exe
 4. 路由器若开启「AP 隔离 / 客户端隔离」，设备之间无法互访，需在路由器关闭
 5. 手机浏览器先打开 `http://<电脑IP>:8787/health`，能返回 `{"ok":true}` 才说明网络通了
 
+## 多上游（provider）
+
+服务本体（`/v1/*`、SSE 封装、鉴权、密钥库、限流、日志、生命周期、控制台）跟具体是哪个 CLI 无关。
+跟 CLI 强绑定的部分全部收在一个 provider 对象里，所以加一个新 CLI 只要加一个对象，上层代码不用改。
+
+### model 路由
+
+`model` 字段支持 `provider/model` 前缀：
+
+```bash
+# 走默认 provider
+-d '{"model":"seed-lite-7b", ...}'
+
+# 显式指定 provider
+-d '{"model":"doubao/seed-lite-7b", ...}'
+```
+
+不带前缀时走默认 provider（`DOUBAO_PROVIDER`，默认 `doubao`），老的调用方零改动。
+`/v1/models` 返回的 `owned_by` 就是 provider 的 id。
+
+会话字段同理带 provider 前缀：豆包是 `doubao_session_id`，换成别的 provider 就是 `<id>_session_id`。
+
+### 当前支持
+
+| id | CLI | 状态 |
+|---|---|---|
+| `doubao` | `@bytedance/doubao-cli` | 可用 |
+
+`GET /api/providers` 能看到每个 provider 的可执行路径、是否已安装、是否为默认，`/api/info` 里也已经带上这份列表。
+
+### 加一个新 CLI
+
+在 `server.js` 的 provider 区加一个对象，注册进 `PROVIDERS` 即可：
+
+```js
+const myProvider = {
+  id: 'mycli',
+  label: 'My CLI',
+  installHint: '未找到 My CLI：请先 npm i -g my-cli 并登录',
+
+  bin() { /* → { command, prefixArgs, shell, quoteArgs } */ },
+  available() { /* CLI 是否装好 */ },
+  chatArgs({ cwd, format, model, effort, sessionId }) { /* → 参数数组 */ },
+  parseLine(line) { /* 单行 JSON 帧，非 JSON 返回 null */ },
+  deltaText(frame) { /* 流式增量文本，没有返回 '' */ },
+  frameText(frame) { /* 结果正文 */ },
+  frameSessionId(frame) { /* 会话 id */ },
+  modelsArgs() { /* 列模型参数 */ },
+  parseModels(raw) { /* 原始输出 → 模型数组 */ },
+  authArgs() { /* 检查登录态参数 */ },
+};
+
+PROVIDERS[myProvider.id] = myProvider;
+```
+
+能直接对上的参考：`claude -p --output-format stream-json`、`codex exec --json`、`gemini -p --output-format json`。
+豆包 CLI 的 headless 参数跟这几个基本同构，所以适配层改动很小。
+
+### 为什么写在同一个文件里
+
+打包走 Node SEA 单可执行文件，`sea-config.json` 只认一个 `main`，运行时不支持 `require('./xxx.js')`。
+拆成 `providers/` 子目录后 exe 里会直接加载失败，所以 provider 层保持单文件 + 注册表。
+
+### 并发
+
+每个 provider 一条串行队列（同一个 CLI 账号一般只有一个活跃实例），不同 provider 互不阻塞。
+`/health` 里的 `queue_mode: per-provider` 表示当前是这个模型。
+
+### 三个已知限制
+
+1. **登录态各自独立**：每接一个 CLI 就多一套 `xxx login`，token 各自过期。统一的是入口，不是账号。
+2. **会话不通用**：豆包有 `--resume`，各家会话语义不同。当前策略是把整段 messages 压成一段文本重发（`messagesToPrompt`），最可移植但 token 消耗更高。
+3. **打包不含 CLI**：CLI 是外部依赖，exe 只是壳，目标机需要先装好对应 CLI 并登录。
+
 ## 接口
 
 ### `GET /health`
