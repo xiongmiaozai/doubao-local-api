@@ -25,8 +25,15 @@ const HOST = process.env.HOST || '127.0.0.1';
 // PUBLIC_MODE=1 hardens the service for exposure through a public HTTPS proxy.
 // Local-only usage stays exactly the same when it is not set.
 const PUBLIC_MODE = process.env.PUBLIC_MODE === '1';
-// 本地模式默认不校验 API Key；要恢复鉴权设 DOUBAO_REQUIRE_AUTH=1。
-const REQUIRE_AUTH = PUBLIC_MODE || process.env.DOUBAO_REQUIRE_AUTH === '1';
+// 鉴权策略：
+//   public       → PUBLIC_MODE，一律校验
+//   always       → DOUBAO_REQUIRE_AUTH=1，连本机也校验
+//   local-bypass → 默认，本机 127.0.0.1 免鉴权，局域网/外网来源必须带 key
+const AUTH_MODE = PUBLIC_MODE
+  ? 'public'
+  : (process.env.DOUBAO_REQUIRE_AUTH === '1' ? 'always' : 'local-bypass');
+// 兼容旧语义：是否对所有请求强制校验（不含「本机放行」策略）
+const REQUIRE_AUTH = AUTH_MODE !== 'local-bypass';
 const TRUST_PROXY = process.env.DOUBAO_TRUST_PROXY === '1';
 const PUBLIC_RPM = Number.parseInt(process.env.DOUBAO_PUBLIC_RPM || '20', 10);
 const ENV_API_KEY = process.env.DOUBAO_LOCAL_API_KEY || '';
@@ -50,7 +57,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const STARTED_AT = Date.now();
 
 // 服务运行开关。控制台的「停止服务」是软停止：进程保留、页面继续可用，
@@ -427,12 +434,41 @@ function safeEqual(a, b) {
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
+// 取本机在局域网中的 IPv4 地址，仅用于在控制台展示「外部访问地址」。
+function localLanIp() {
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net && net.family === 'IPv4' && !net.internal) return net.address;
+    }
+  }
+  return '';
+}
+
+// 判断请求是否来自本机。只看 socket 层地址，不信任 X-Forwarded-For（可伪造）。
+function isLoopback(req) {
+  const ip = (req.socket && req.socket.remoteAddress) || '';
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+// 是否需要校验 API Key：
+//   PUBLIC_MODE / DOUBAO_REQUIRE_AUTH=1 → 一律校验
+//   否则 → 本机（127.0.0.1 / ::1）免鉴权，局域网或外网来源必须带 key
+function needsAuth(req) {
+  if (PUBLIC_MODE) return true;
+  if (process.env.DOUBAO_REQUIRE_AUTH === '1') return true;
+  return !isLoopback(req);
+}
+
 function authorized(req) {
   const keys = validKeys();
   if (!keys.length) {
-    // 一把密钥都没配置过 → 本地放行。配置过但全部被禁用 → 拒绝：
-    // 旧写法这里返回 !PUBLIC_MODE，等于「关掉所有密钥 = 完全放开」，逻辑是反的。
-    return !PUBLIC_MODE && keyStore.keys.length === 0;
+    // 没有任何可用密钥：
+    //   - 公网模式或外部来源 → 拒绝（否则等于对外开放且无门禁）
+    //   - 本机：没配置过密钥 → 放行；配置过但全部被禁用 → 拒绝
+    //     （旧写法返回 !PUBLIC_MODE，等于「关掉所有密钥 = 完全放开」，逻辑是反的）
+    if (PUBLIC_MODE || !isLoopback(req)) return false;
+    return keyStore.keys.length === 0;
   }
   const header = req.headers.authorization || '';
   const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
@@ -908,10 +944,10 @@ const server = http.createServer(async (req, res) => {
         error: { message: '服务已停止，请在控制台点击「启动服务」恢复', type: 'service_paused' },
       });
     }
-    // 本地模式（非 PUBLIC_MODE）默认完全免鉴权，与 Ollama / LM Studio 一致，
-    // 任何客户端不填 API Key 也能直连。PUBLIC_MODE=1 或 DOUBAO_REQUIRE_AUTH=1
-    // 时仍然强制校验，防止公网暴露后被人白用。
-    if (REQUIRE_AUTH && !authorized(req)) {
+    // 鉴权策略：本机（127.0.0.1 / ::1）免鉴权，零配置直连；
+    // 来自局域网或外网的请求必须带有效 API Key；PUBLIC_MODE=1 或
+    // DOUBAO_REQUIRE_AUTH=1 时连本机也一并校验。
+    if (needsAuth(req) && !authorized(req)) {
       return sendJson(res, 401, { error: { message: 'API Key 无效', type: 'invalid_api_key' } });
     }
     if (rateLimited(req)) {
@@ -943,6 +979,9 @@ const server = http.createServer(async (req, res) => {
         active_key_id: keyStore.activeId,
         key_file: KEYS_FILE,
         auth_required: REQUIRE_AUTH,
+        auth_mode: AUTH_MODE,
+        lan_url: `http://${localLanIp() || '<本机IP>'}:${PORT}`,
+        listen_all: HOST === '0.0.0.0',
         permission_mode: PERMISSION_MODE,
         version: VERSION,
         packaged: IS_SEA,
@@ -965,6 +1004,7 @@ const server = http.createServer(async (req, res) => {
         packaged: IS_SEA,
         version: VERSION,
         authRequired: REQUIRE_AUTH,
+        authMode: AUTH_MODE,
         inflight: stats.inflight,
       });
     }
@@ -1192,11 +1232,17 @@ function onListening() {
     console.warn('警告：未检测到豆包 CLI。服务仍会启动，但 /v1/* 对话请求会失败。');
     console.warn('      请执行 npm install -g "@bytedance/doubao-cli" 并 doubao login，然后重启。');
   }
-  if (!REQUIRE_AUTH) {
-    console.log('本地模式：/v1/* 免鉴权（要开启鉴权请设 DOUBAO_REQUIRE_AUTH=1 或 PUBLIC_MODE=1）');
-    if (currentApiKey()) console.log(`已保存 API Key ${validKeys().length} 个（当前不校验）`);
+  if (AUTH_MODE === 'local-bypass') {
+    console.log(`鉴权策略：本机（127.0.0.1 / ::1）免鉴权，外部来源需带 API Key（有效密钥 ${validKeys().length} 个）`);
+    if (HOST === '127.0.0.1' || HOST === 'localhost') {
+      console.log('当前仅监听 127.0.0.1，外部无法访问；要开放局域网请设 HOST=0.0.0.0 启动。');
+    } else {
+      const lan = localLanIp();
+      if (lan) console.log(`局域网访问：http://${lan}:${PORT}/v1 （必须携带 API Key）`);
+    }
+    if (!validKeys().length) console.log('警告：尚未配置任何可用 API Key，外部请求将被拒绝。');
   } else if (currentApiKey()) {
-    console.log(`已启用 API Key 鉴权（来源：${apiKeySource()}，有效密钥 ${validKeys().length} 个）`);
+    console.log(`已启用 API Key 鉴权（${AUTH_MODE === 'public' ? '公网模式' : '强制模式'}，来源：${apiKeySource()}，有效密钥 ${validKeys().length} 个）`);
   } else {
     console.log('未设置 API Key，/v1/* 无需鉴权');
   }

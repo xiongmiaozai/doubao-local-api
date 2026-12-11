@@ -106,7 +106,9 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 | `DOUBAO_MODEL` | 空（CLI 默认） | 默认模型 ID 或名称 |
 | `DOUBAO_EFFORT` | 空 | 推理强度：`none/minimal/low/medium/high/xhigh/max` |
 | `DOUBAO_PERMISSION_MODE` | `ask_risky` | 权限模式；API 无法回答交互式审批，信任环境可设 `always_allow` |
-| `DOUBAO_LOCAL_API_KEY` | 空 | 设置后由环境变量管理一个只读密钥，网页不可修改；不设置则可在网页中生成多个密钥，保存在 `data/keys.json` |
+| `DOUBAO_LOCAL_API_KEY` | 空 | 设置后由环境变量管理一个只读密钥，网页不可修改；不设置则可在网页中生成多个密钥，保存在 `%USERPROFILE%\.doubao-local-api\keys.json` |
+| `DOUBAO_REQUIRE_AUTH` | `0` | 设为 `1` 时连本机（127.0.0.1）请求也强制校验 API Key；默认策略见下方「鉴权策略」 |
+| `DOUBAO_DATA_DIR` | `%USERPROFILE%\.doubao-local-api` | 密钥库所在目录，源码运行与打包 exe 共用 |
 | `PUBLIC_MODE` | `0` | 设为 `1` 启用公网严格模式：强制 API Key、禁用网页控制台和全部 `/api/*` 管理接口、忽略客户端指定的工作目录、关闭通配 CORS、限流、缩短超时、健康检查只返回 `{"ok":true}` |
 | `DOUBAO_PUBLIC_RPM` | `20` | 公网模式下每 IP 每分钟允许的请求数；设为 `0` 表示不限流（不推荐） |
 | `DOUBAO_TRUST_PROXY` | `0` | 设为 `1` 时信任反向代理传来的 `X-Forwarded-For` 用于限流；只有在确认请求必经你自己的代理时才开启 |
@@ -114,6 +116,29 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 | `DOUBAO_TIMEOUT_MS` | `600000` | 单次任务超时 |
 | `DOUBAO_CLI` | 自动 | 手动指定 CLI 命令路径 |
 | `DOUBAO_NODE` | 自动 | 打包成 exe 后，手动指定用来运行豆包 CLI 的 `node.exe` 路径 |
+
+## 鉴权策略
+
+默认是「本机免鉴权、外部需密钥」：
+
+| 来源 | 无密钥 | 带错误密钥 | 带正确密钥 |
+|---|---|---|---|
+| 本机 `127.0.0.1` / `::1` | ✅ 放行 | ✅ 放行 | ✅ 放行 |
+| 局域网 / 外网 | ❌ 401 | ❌ 401 | ✅ 放行 |
+
+三种模式由环境变量切换：
+
+| 模式 | 触发条件 | 行为 |
+|---|---|---|
+| `local-bypass` | 默认 | 本机免鉴权，外部来源校验密钥 |
+| `always` | `DOUBAO_REQUIRE_AUTH=1` | 全部来源（含本机）都校验密钥 |
+| `public` | `PUBLIC_MODE=1` | 全部校验，同时禁用控制台与管理接口 |
+
+判断「是否本机」只看 TCP 连接的对端地址，**不信任 `X-Forwarded-For`**（可伪造）。因此：
+- 想让局域网其他设备使用，需 `HOST=0.0.0.0` 启动，它们必须带 API Key
+- 经过反向代理时，对端地址是代理本身（通常是 127.0.0.1），会命中「本机放行」；这种场景应当开 `PUBLIC_MODE=1`
+
+「本机放行」的意义：自己电脑上的客户端（Griptape Nodes、Cherry Studio 等）不用填密钥就能直连，而同一局域网里别人访问时仍要过密钥校验。
 
 ## 接口
 

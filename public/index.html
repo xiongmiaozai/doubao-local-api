@@ -966,7 +966,7 @@
     $('statKeys').textContent = state.keySource === 'env' ? '1' : String(state.keys.length);
     $('statKeysSub').textContent = state.keySource === 'env'
       ? '由环境变量管理'
-      : (state.keys.length ? enabled + ' 个启用 / ' + state.keys.length + ' 个' : '未配置（免鉴权）');
+      : (state.keys.length ? enabled + ' 个启用 / ' + state.keys.length + ' 个' : '未配置，外部将拒绝');
     $('statChats').textContent = String(stats.chats || 0);
     $('statChatsSub').textContent = stats.avgChatMs ? '平均 ' + (stats.avgChatMs / 1000).toFixed(1) + ' 秒/次' : '本次启动以来';
     renderRecent(stats.recent || []);
@@ -994,13 +994,21 @@
   }
 
   // ---------------- 概览：信息与代码片段 ----------------
+  function authModeText(info) {
+    const mode = info.auth_mode || (info.auth_required ? 'always' : 'local-bypass');
+    if (mode === 'public') return '公网模式：全部请求校验密钥';
+    if (mode === 'always') return '强制校验：全部请求需密钥';
+    return '本机免鉴权 · 外部需密钥';
+  }
+
   function renderInfo() {
     const info = state.info || {};
     const rows = [
       ['API 地址', info.address || '—', true],
+      ['局域网地址', info.listen_all ? (info.lan_url || '—') : '当前未监听（需 HOST=0.0.0.0）', true],
       ['工作目录', info.cwd || '—', true],
       ['CLI 路径', info.cli || '—', true],
-      ['鉴权模式', info.auth_required ? '强制校验密钥' : '本地免鉴权', false],
+      ['鉴权模式', authModeText(info), false],
       ['CLI 登录', state.cli ? (state.cli.ok ? '已登录' : '未登录') : '检测中…', false],
       ['权限模式', info.permission_mode || '—', false],
       ['密钥文件', info.key_file || '—', true],
@@ -1152,7 +1160,7 @@
     $('deleteAllKeys').disabled = locked || state.keys.length === 0;
     $('keyHint').innerHTML = locked
       ? '密钥由环境变量 <code>DOUBAO_LOCAL_API_KEY</code> 提供，网页里不能增删改。'
-      : '生成后客户端用 <code>Authorization: Bearer &lt;密钥&gt;</code> 调用；本机默认免鉴权，密钥仅在开启强制校验时生效。';
+      : '本机（127.0.0.1）访问免鉴权，局域网/外网访问必须带 <code>Authorization: Bearer &lt;密钥&gt;</code>。';
     $('keyFilePath').textContent = state.info && state.info.key_file ? '文件：' + state.info.key_file : '';
 
     const list = $('keyList');
@@ -1163,7 +1171,7 @@
       return;
     }
     if (!state.keys.length) {
-      list.innerHTML = '<div class="empty" style="padding:20px 0">还没有密钥。本机默认免鉴权，需要时再生成。</div>';
+      list.innerHTML = '<div class="empty" style="padding:20px 0">还没有密钥。本机可直连，但局域网/外网访问会被拒绝，建议生成一个。</div>';
       return;
     }
     list.innerHTML = state.keys.map((k) => {
@@ -1534,7 +1542,7 @@
     $('deleteAllKeys').addEventListener('click', async () => {
       const ok = await confirmDialog({
         title: '清除全部密钥？',
-        message: '删除后本机不再保存任何密钥；如果开着强制鉴权，客户端将无法通过校验。',
+        message: '删除后局域网/外网的客户端将全部被拒绝（本机仍可直连）。确定清空？',
         confirmText: '全部清除',
         danger: true,
       });
