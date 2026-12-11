@@ -42,6 +42,11 @@ const DEFAULT_MODEL = process.env.DOUBAO_MODEL || '';
 const DEFAULT_EFFORT = process.env.DOUBAO_EFFORT || '';
 const PERMISSION_MODE = process.env.DOUBAO_PERMISSION_MODE || 'ask_risky';
 const TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_TIMEOUT_MS || (PUBLIC_MODE ? '120000' : '600000'), 10);
+// 轻量命令（列模型、查登录态）单独设短超时：它们不该因为一个卡住的对话等上十分钟。
+const SIMPLE_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_SIMPLE_TIMEOUT_MS || '45000', 10);
+// 流式请求连续这么久没有任何输出，判定上游卡死并主动中止。
+// 没有这一层的话，一个挂住的 CLI 要占满 TIMEOUT_MS 才释放队列。
+const STREAM_IDLE_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_STREAM_IDLE_MS || '120000', 10);
 const DEFAULT_CWD = path.resolve(process.env.DOUBAO_WORKDIR || process.cwd());
 const DATA_DIR = path.join(BASE_DIR, 'data');
 // 密钥库固定在用户目录下，源码运行与打包 exe 共用同一份。
@@ -57,7 +62,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const STARTED_AT = Date.now();
 
 // 服务运行开关。控制台的「停止服务」是软停止：进程保留、页面继续可用，
@@ -73,6 +78,7 @@ const stats = {
   errors: 0,
   inflight: 0,
   recent: [],
+  lastError: null,
 };
 
 function recordRequest(entry) {
@@ -325,8 +331,15 @@ function rateLimited(req) {
 // 但不同 provider 是各自独立的子进程，不该互相堵住。
 const queues = new Map();
 function enqueueFor(key, task) {
+  const queuedAt = Date.now();
   const prev = queues.get(key) || Promise.resolve();
-  const run = prev.then(task, task);
+  const wrapped = () => {
+    const waited = Date.now() - queuedAt;
+    // 排队超过 5 秒说明上游正忙（或卡住），打一条日志，否则前端只看到「没反应」。
+    if (waited > 5000) console.warn(`上游 ${key} 排队 ${Math.round(waited / 1000)} 秒后才开始执行`);
+    return task();
+  };
+  const run = prev.then(wrapped, wrapped);
   queues.set(key, run.catch(() => {}));
   return run;
 }
@@ -695,10 +708,13 @@ function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effo
     let stdout = '';
     let stderr = '';
     let timer = null;
+    let idleTimer = null;
+    let lastFrameAt = Date.now();
     let settled = false;
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
+      if (idleTimer) clearInterval(idleTimer);
       fs.rmSync(tempDir, { recursive: true, force: true });
     };
     const finish = (error, value) => {
@@ -715,10 +731,26 @@ function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effo
       finish(Object.assign(new Error(`${provider.label} 超时（${TIMEOUT_MS} ms）`), { status: 504 }));
     }, TIMEOUT_MS);
 
+    // 流式请求长时间收不到任何字节，说明上游把进程挂住了。
+    // 不主动中止的话，它要占满 TIMEOUT_MS 才释放 provider 队列，期间所有请求都在排队。
+    if (onLine) {
+      idleTimer = setInterval(() => {
+        if (settled || Date.now() - lastFrameAt < STREAM_IDLE_TIMEOUT_MS) return;
+        child.kill('SIGTERM');
+        setTimeout(() => child.kill('SIGKILL'), 3000).unref();
+        finish(Object.assign(
+          new Error(`${provider.label} 连续 ${Math.round(STREAM_IDLE_TIMEOUT_MS / 1000)} 秒没有任何输出，已中止（CLI 可能卡在交互等待，请检查登录态）`),
+          { status: 504, idle_timeout: true },
+        ));
+      }, 5000);
+      idleTimer.unref();
+    }
+
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       stdout += chunk;
       if (!onLine) return;
+      lastFrameAt = Date.now();
       const parts = stdout.split(/\r?\n/);
       stdout = parts.pop();
       for (const part of parts) {
@@ -788,6 +820,7 @@ function completionId() {
 }
 
 async function handleCompletion(req, res, body) {
+  const chatStartedAt = Date.now();
   // Never let a remote caller choose where the local CLI runs.
   const cwd = validateCwd(PUBLIC_MODE ? DEFAULT_CWD : (body.doubao_cwd || req.headers['x-doubao-cwd']));
   const prompt = messagesToPrompt(body.messages);
@@ -852,6 +885,12 @@ async function handleCompletion(req, res, body) {
       res.write('data: [DONE]\n\n');
       void output;
     } catch (error) {
+      // 以前这里只往 SSE 里写一段文字：HTTP 仍返回 200，日志和统计完全看不出失败，
+      // 于是「服务卡死」在监控里表现为「一切正常」。
+      const seconds = Math.round((Date.now() - chatStartedAt) / 1000);
+      console.error(`对话失败（${provider.id}，${seconds} 秒，model=${modelLabel}）：${error.message}`);
+      stats.lastError = { ts: Date.now(), provider: provider.id, model: modelLabel, seconds, message: error.message };
+      stats.errors += 1;
       send({
         id, object: 'chat.completion.chunk', created, model: modelLabel,
         choices: [{ index: 0, delta: { content: `\n[错误] ${error.message}` }, finish_reason: 'stop' }],
@@ -884,16 +923,11 @@ async function handleCompletion(req, res, body) {
 // 缓存按 provider 分开：不同上游的模型清单互不影响。
 const MODEL_CACHE_MS = 60_000;
 const modelCache = new Map();
+// 正在进行的后台刷新，避免同一时刻起多个 CLI 进程。
+const modelRefreshing = new Map();
 
-async function handleModels(req, res, forceRefresh = false, provider = defaultProvider()) {
-  const cached = modelCache.get(provider.id);
-  if (!forceRefresh && cached && cached.data && Date.now() - cached.at < MODEL_CACHE_MS) {
-    return sendJson(res, 200, { object: 'list', data: cached.data });
-  }
-  const raw = (await enqueueFor(provider.id, () => runModelList(provider))).stdout;
-  let candidates = provider.parseModels(raw);
-  if (!candidates.length && provider === defaultProvider() && DEFAULT_MODEL) candidates = [DEFAULT_MODEL];
-  const data = candidates.map((item) => {
+function normalizeModels(candidates, provider) {
+  return candidates.map((item) => {
     const id = typeof item === 'string' ? item : item.id || item.name || item.model;
     const isObject = typeof item === 'object' && item !== null;
     return {
@@ -907,11 +941,45 @@ async function handleModels(req, res, forceRefresh = false, provider = defaultPr
       default_effort: isObject ? item.default_effort : undefined,
     };
   }).filter((item) => item.id);
-  modelCache.set(provider.id, { at: Date.now(), data });
+}
+
+function refreshModels(provider) {
+  if (modelRefreshing.has(provider.id)) return modelRefreshing.get(provider.id);
+  const task = (async () => {
+    try {
+      const raw = (await enqueueFor(provider.id, () => runModelList(provider))).stdout;
+      let candidates = provider.parseModels(raw);
+      if (!candidates.length && provider === defaultProvider() && DEFAULT_MODEL) candidates = [DEFAULT_MODEL];
+      const data = normalizeModels(candidates, provider);
+      if (data.length) modelCache.set(provider.id, { at: Date.now(), data });
+      return data;
+    } finally {
+      modelRefreshing.delete(provider.id);
+    }
+  })();
+  modelRefreshing.set(provider.id, task);
+  return task;
+}
+
+async function handleModels(req, res, forceRefresh = false, provider = defaultProvider()) {
+  const cached = modelCache.get(provider.id);
+  const fresh = Boolean(cached && cached.data && Date.now() - cached.at < MODEL_CACHE_MS);
+  if (!forceRefresh && fresh) {
+    return sendJson(res, 200, { object: 'list', data: cached.data, cached: true });
+  }
+  // 有旧数据就先给旧数据、刷新放后台：
+  // 一个卡住的对话不该让「读模型列表」也跟着排队几分钟。
+  if (!forceRefresh && cached && cached.data) {
+    refreshModels(provider).catch((error) => {
+      console.error(`后台刷新模型列表失败（${provider.id}）：${error.message}`);
+    });
+    return sendJson(res, 200, { object: 'list', data: cached.data, cached: true, stale: true });
+  }
+  const data = await refreshModels(provider);
   sendJson(res, 200, { object: 'list', data });
 }
 
-function runSimple(provider, args, label) {
+function runSimple(provider, args, label, timeoutMs = SIMPLE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const child = spawnCli(provider, args, {
       cwd: DEFAULT_CWD,
@@ -920,14 +988,35 @@ function runSimple(provider, args, label) {
     });
     let stdout = '';
     let stderr = '';
+    let settled = false;
+
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+
+    // 没有超时的轻量命令会永久占住 provider 队列，这是「服务整体不可用」的直接原因。
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+      finish(Object.assign(
+        new Error(`${label || provider.label} 超时（${Math.round(timeoutMs / 1000)} 秒），已中止`),
+        { status: 504 },
+      ));
+    }, timeoutMs);
+    timer.unref();
+
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', (error) => reject(cliLaunchError(provider, error)));
+    child.on('error', (error) => finish(cliLaunchError(provider, error)));
     child.on('close', (code) => {
-      if (code !== 0) return reject(new Error(stderr.trim() || `${label || provider.label} 退出码 ${code}`));
-      resolve({ stdout, stderr, code });
+      if (code !== 0) return finish(new Error(stderr.trim() || `${label || provider.label} 退出码 ${code}`));
+      finish(null, { stdout, stderr, code });
     });
   });
 }
@@ -1372,6 +1461,16 @@ const server = http.createServer(async (req, res) => {
     }
     return sendJson(res, 404, { error: { message: '未找到接口', type: 'not_found' } });
   } catch (error) {
+    const status = error.status && error.status >= 400 && error.status < 600 ? error.status : 500;
+    if (status >= 500) {
+      console.error(`请求失败 ${req.method} ${url.pathname} → ${status}：${error.message}`);
+      stats.lastError = { ts: Date.now(), path: url.pathname, status, message: error.message };
+    }
+    // 响应头可能已经发出（流式中途失败），这时不能再写一次状态行。
+    if (res.headersSent) {
+      try { res.end(); } catch { /* 连接已断开 */ }
+      return;
+    }
     return sendError(res, error);
   }
 });
