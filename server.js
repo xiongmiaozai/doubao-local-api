@@ -50,6 +50,58 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
+const VERSION = '1.1.0';
+const STARTED_AT = Date.now();
+
+// 服务运行开关。控制台的「停止服务」是软停止：进程保留、页面继续可用，
+// 只是 /v1/* 拒绝新请求——否则进程一退出，网页就再也发不出「启动」请求了。
+let serviceRunning = true;
+let shuttingDown = false;
+
+// 控制台展示用的运行指标与最近请求。
+const stats = {
+  requests: 0,
+  chats: 0,
+  modelLists: 0,
+  errors: 0,
+  inflight: 0,
+  recent: [],
+};
+
+function recordRequest(entry) {
+  stats.recent.unshift(entry);
+  if (stats.recent.length > 50) stats.recent.length = 50;
+}
+
+// 内存日志：控制台「日志」页直接读它，不用去翻控制台窗口。
+const LOG_LIMIT = 500;
+const logBuffer = [];
+let logSeq = 0;
+
+function toLogText(part) {
+  if (typeof part === 'string') return part;
+  if (part instanceof Error) return part.stack || part.message;
+  try {
+    return JSON.stringify(part);
+  } catch {
+    return String(part);
+  }
+}
+
+function recordLog(level, parts) {
+  const message = parts.map(toLogText).join(' ').replace(/\u001b\[[0-9;]*m/g, '');
+  logBuffer.push({ id: ++logSeq, ts: Date.now(), level, message });
+  if (logBuffer.length > LOG_LIMIT) logBuffer.splice(0, logBuffer.length - LOG_LIMIT);
+}
+
+for (const [level, method] of [['info', 'log'], ['warn', 'warn'], ['error', 'error']]) {
+  const original = console[method].bind(console);
+  console[method] = (...parts) => {
+    recordLog(level, parts);
+    original(...parts);
+  };
+}
+
 // The console page ships as a SEA asset inside the packaged exe, and as a
 // plain file when running from source.
 function readIndexHtml() {
@@ -657,7 +709,14 @@ async function handleCompletion(req, res, body) {
   sendJson(res, 200, response);
 }
 
-async function handleModels(req, res) {
+// 列模型每次都要起一次 CLI（几秒），短期缓存一下，控制台刷新不至于卡住。
+const MODEL_CACHE_MS = 60_000;
+let modelCache = { at: 0, data: null };
+
+async function handleModels(req, res, forceRefresh = false) {
+  if (!forceRefresh && modelCache.data && Date.now() - modelCache.at < MODEL_CACHE_MS) {
+    return sendJson(res, 200, { object: 'list', data: modelCache.data });
+  }
   const objects = collectJsonObjects((await enqueue(() => runModelList())).stdout);
   let candidates = [];
   for (const obj of objects) {
@@ -680,6 +739,7 @@ async function handleModels(req, res) {
       default_effort: typeof item === 'object' && item !== null ? item.default_effort : undefined,
     };
   }).filter((item) => item.id);
+  modelCache = { at: Date.now(), data };
   sendJson(res, 200, { object: 'list', data });
 }
 
@@ -731,6 +791,60 @@ function openBrowser(url) {
   execFile(command, args, { windowsHide: true }, (error) => {
     if (error) console.log(`无法自动打开浏览器，请手动访问：${url}（${error.message}）`);
   });
+}
+
+// 以当前运行方式重新拉起一个脱离父进程的实例（exe 双击启动 / node server.js）。
+function spawnSelf() {
+  const env = { ...process.env, DOUBAO_START_RETRY: '1' };
+  const options = {
+    cwd: BASE_DIR,
+    detached: true,
+    stdio: 'ignore',
+    env,
+    windowsHide: false,
+  };
+  const child = IS_SEA
+    ? spawn(process.execPath, [], options)
+    : spawn(process.execPath, [path.join(__dirname, 'server.js')], options);
+  child.unref();
+  return child.pid;
+}
+
+function shutdownService(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  serviceRunning = false;
+  console.log('服务正在退出…');
+  const exit = () => process.exit(code);
+  server.close(exit);
+  setTimeout(exit, 3000).unref();
+}
+
+function restartService() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  serviceRunning = false;
+  console.log('服务正在重启…');
+  let launched = false;
+  const launch = () => {
+    if (launched) return;
+    launched = true;
+    try {
+      const pid = spawnSelf();
+      console.log(`已拉起新实例（PID ${pid}）`);
+    } catch (error) {
+      console.error(`重启失败：${error.message}`);
+    }
+  };
+  // 先关闭监听释放端口，再拉起新进程；端口被旧进程占用的瞬间由新进程自动重试。
+  server.close(() => {
+    launch();
+    setTimeout(() => process.exit(0), 250);
+  });
+  setTimeout(() => {
+    launch();
+    process.exit(0);
+  }, 2500).unref();
 }
 
 const server = http.createServer(async (req, res) => {
@@ -788,6 +902,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname.startsWith('/v1/')) {
+    // 软停止：进程还在（控制台可点「启动服务」恢复），但不接受业务请求。
+    if (!serviceRunning) {
+      return sendJson(res, 503, {
+        error: { message: '服务已停止，请在控制台点击「启动服务」恢复', type: 'service_paused' },
+      });
+    }
     // 本地模式（非 PUBLIC_MODE）默认完全免鉴权，与 Ollama / LM Studio 一致，
     // 任何客户端不填 API Key 也能直连。PUBLIC_MODE=1 或 DOUBAO_REQUIRE_AUTH=1
     // 时仍然强制校验，防止公网暴露后被人白用。
@@ -824,7 +944,76 @@ const server = http.createServer(async (req, res) => {
         key_file: KEYS_FILE,
         auth_required: REQUIRE_AUTH,
         permission_mode: PERMISSION_MODE,
+        version: VERSION,
+        packaged: IS_SEA,
+        state: serviceRunning ? 'running' : 'paused',
+        pid: process.pid,
+        started_at: new Date(STARTED_AT).toISOString(),
+        uptime_ms: Date.now() - STARTED_AT,
       });
+    }
+
+    // --- 服务生命周期 ---------------------------------------------------------
+    if (url.pathname === '/api/lifecycle' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        state: serviceRunning ? 'running' : 'paused',
+        pid: process.pid,
+        startedAt: new Date(STARTED_AT).toISOString(),
+        uptimeMs: Date.now() - STARTED_AT,
+        host: HOST,
+        port: PORT,
+        packaged: IS_SEA,
+        version: VERSION,
+        authRequired: REQUIRE_AUTH,
+        inflight: stats.inflight,
+      });
+    }
+    if (url.pathname === '/api/lifecycle/start' && req.method === 'POST') {
+      if (serviceRunning) return sendJson(res, 200, { state: 'running', changed: false });
+      serviceRunning = true;
+      console.log('服务已启动（恢复接受 /v1 请求）');
+      return sendJson(res, 200, { state: 'running', changed: true });
+    }
+    if (url.pathname === '/api/lifecycle/stop' && req.method === 'POST') {
+      if (!serviceRunning) return sendJson(res, 200, { state: 'paused', changed: false });
+      serviceRunning = false;
+      console.log('服务已停止（进程保留，可在控制台重新启动）');
+      return sendJson(res, 200, { state: 'paused', changed: true });
+    }
+    if (url.pathname === '/api/lifecycle/restart' && req.method === 'POST') {
+      sendJson(res, 202, { ok: true, message: '正在重启服务' });
+      setTimeout(() => restartService(), 200);
+      return;
+    }
+    if (url.pathname === '/api/lifecycle/shutdown' && req.method === 'POST') {
+      sendJson(res, 202, { ok: true, message: '服务正在退出' });
+      setTimeout(() => shutdownService(0), 200);
+      return;
+    }
+
+    // --- 运行统计与日志 -------------------------------------------------------
+    if (url.pathname === '/api/stats' && req.method === 'GET') {
+      const chats = stats.recent.filter((item) => item.kind === 'chat' && item.status === 200);
+      const avgMs = chats.length
+        ? Math.round(chats.reduce((sum, item) => sum + (item.ms || 0), 0) / chats.length)
+        : 0;
+      return sendJson(res, 200, {
+        ...stats,
+        uptimeMs: Date.now() - STARTED_AT,
+        startedAt: new Date(STARTED_AT).toISOString(),
+        avgChatMs: avgMs,
+        modelCacheAgeMs: modelCache.at ? Date.now() - modelCache.at : null,
+      });
+    }
+    if (url.pathname === '/api/logs' && req.method === 'GET') {
+      const since = Number.parseInt(url.searchParams.get('since') || '0', 10) || 0;
+      const level = url.searchParams.get('level') || '';
+      const items = logBuffer.filter((item) => item.id > since && (!level || item.level === level));
+      return sendJson(res, 200, { logs: items, lastId: logSeq, limit: LOG_LIMIT });
+    }
+    if (url.pathname === '/api/logs' && req.method === 'DELETE') {
+      logBuffer.length = 0;
+      return sendJson(res, 200, { ok: true, lastId: logSeq });
     }
 
     // --- multi-key management -------------------------------------------------
@@ -916,9 +1105,12 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (url.pathname === '/health' && req.method === 'GET') {
-      if (PUBLIC_MODE) return sendJson(res, 200, { ok: true });
+      if (PUBLIC_MODE) return sendJson(res, 200, { ok: true, paused: !serviceRunning });
       return sendJson(res, 200, {
         ok: true,
+        paused: !serviceRunning,
+        version: VERSION,
+        uptime_ms: Date.now() - STARTED_AT,
         cli: CLI.command,
         cwd: DEFAULT_CWD,
         default_model: DEFAULT_MODEL || null,
@@ -926,11 +1118,56 @@ const server = http.createServer(async (req, res) => {
       });
     }
     if (url.pathname === '/v1/models' && req.method === 'GET') {
-      return await handleModels(req, res);
+      const startedAt = Date.now();
+      stats.requests += 1;
+      stats.modelLists += 1;
+      try {
+        await handleModels(req, res, url.searchParams.get('refresh') === '1');
+        recordRequest({
+          ts: startedAt, kind: 'models', label: '列出模型', status: 200,
+          ms: Date.now() - startedAt,
+        });
+      } catch (error) {
+        stats.errors += 1;
+        recordRequest({
+          ts: startedAt, kind: 'models', label: '列出模型', status: error.status || 500,
+          ms: Date.now() - startedAt,
+        });
+        throw error;
+      }
+      return;
     }
     if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
       const body = await readBody(req);
-      return await handleCompletion(req, res, body);
+      const startedAt = Date.now();
+      stats.requests += 1;
+      stats.chats += 1;
+      stats.inflight += 1;
+      let label = '(无效请求)';
+      try {
+        label = messagesToPrompt(body.messages)
+          .replace(/^(User|System|Assistant):\s*/gm, '')
+          .slice(0, 80);
+      } catch {
+        // 保留占位文案，错误由 handleCompletion 抛出
+      }
+      try {
+        await handleCompletion(req, res, body);
+        recordRequest({
+          ts: startedAt, kind: 'chat', label, model: body.model || DEFAULT_MODEL || 'auto',
+          status: 200, ms: Date.now() - startedAt,
+        });
+      } catch (error) {
+        stats.errors += 1;
+        recordRequest({
+          ts: startedAt, kind: 'chat', label, model: body.model || DEFAULT_MODEL || 'auto',
+          status: error.status || 500, ms: Date.now() - startedAt,
+        });
+        throw error;
+      } finally {
+        stats.inflight -= 1;
+      }
+      return;
     }
     return sendJson(res, 404, { error: { message: '未找到接口', type: 'not_found' } });
   } catch (error) {
@@ -938,10 +1175,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
+function onListening() {
   const displayHost = HOST === '0.0.0.0' ? '127.0.0.1' : HOST;
   const address = `http://${displayHost}:${PORT}`;
-  console.log(PUBLIC_MODE ? '豆包本地 API 已启动（PUBLIC_MODE 严格模式）' : '豆包本地 API 已启动');
+  console.log(PUBLIC_MODE ? `豆包本地 API v${VERSION} 已启动（PUBLIC_MODE 严格模式）` : `豆包本地 API v${VERSION} 已启动`);
   console.log(`API 地址：${address}/v1`);
   if (PUBLIC_MODE) {
     console.log('管理接口与网页控制台已禁用；请只通过 HTTPS 反向代理暴露 /v1/*。');
@@ -964,14 +1201,31 @@ server.listen(PORT, HOST, () => {
     console.log('未设置 API Key，/v1/* 无需鉴权');
   }
   openBrowser(`${address}/`);
-});
+}
+
+function startListening() {
+  server.listen(PORT, HOST, onListening);
+}
+
+startListening();
 
 process.on('SIGINT', () => server.close(() => process.exit(0)));
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 
+// 「重启服务」会先退出旧进程，新进程可能撞上端口尚未释放的瞬间：
+// DOUBAO_START_RETRY=1 时自动重试若干次，避免重启失败。
+let listenAttempts = 0;
+const MAX_LISTEN_RETRIES = process.env.DOUBAO_START_RETRY === '1' ? 15 : 0;
+
 // A packaged exe is usually started by double-click, so a startup failure must
 // not close the console window before the message can be read.
 server.on('error', (error) => {
+  if (error && error.code === 'EADDRINUSE' && listenAttempts < MAX_LISTEN_RETRIES) {
+    listenAttempts += 1;
+    console.log(`端口 ${PORT} 尚未释放，400ms 后重试（${listenAttempts}/${MAX_LISTEN_RETRIES}）…`);
+    setTimeout(startListening, 400);
+    return;
+  }
   const hint = error && error.code === 'EADDRINUSE'
     ? `端口 ${PORT} 已被占用：可能已有一个实例在运行，或改用 PORT=其他端口 启动。`
     : `启动失败：${error && error.message ? error.message : error}`;
