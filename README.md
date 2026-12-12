@@ -103,6 +103,55 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 
 密钥保存在 `%USERPROFILE%\.doubao-local-api\keys.json`（可用 `DOUBAO_DATA_DIR` 覆盖），源码运行与打包 exe 共用同一份。
 
+### 控制台（新版为默认，`/`）
+
+`public/console-v2.html` 是重新设计的控制台，**自 1.10.0 起作为默认首页**，`http://127.0.0.1:8787/` 直接打开，设计说明见 `design/DESIGN-SYSTEM.md`。
+
+- 旧版控制台保留在 `/classic`，随时可对照与回滚；`/v2` 已成 302 重定向到 `/`，老书签不失效
+- 源码方式运行（`node server.js`）直接生效；打包 exe 需重新执行 `node build-exe.js`
+- 页面已作为 SEA asset 内嵌（见 `sea-config.json` 的 `assets`），exe 在没有 `public/` 目录的机器上也能打开新版控制台
+- `public/console-v2.html` 缺失或未内嵌时，`/` 自动回落到旧控制台，不会白屏
+- 对接的是同一套接口，没有新增后端依赖；连不上服务时进入带黄条提示的演示模式
+
+### CLI 检测与一键安装（`/`「能力 → 上游」）
+
+本机没装豆包 CLI 时，控制台会直接给出安装入口，不需要用户去开终端。
+
+```bash
+# 上游页数据：通道占用 + 路由 + 上游状态，一次拿全（纯内存读，不起子进程）
+curl http://127.0.0.1:8787/api/upstream
+
+# 只读检测：不起子进程、不联网，只读文件系统
+curl http://127.0.0.1:8787/api/cli/detect
+
+# 开始安装（长任务）：立刻返回 job id，随后轮询日志
+curl -X POST http://127.0.0.1:8787/api/cli/install \
+  -H 'Content-Type: application/json' \
+  -d '{"registry":"https://registry.npmmirror.com"}'   # registry 可省略
+
+curl http://127.0.0.1:8787/api/cli/install/<jobId>     # {state, log, code, error}
+curl -X DELETE http://127.0.0.1:8787/api/cli/install   # 取消 / 收起已结束的日志
+```
+
+检测结果分三态，因为失败原因完全不同：
+
+| `state` | 含义 | 下一步 |
+|---|---|---|
+| `ready` | npm 包与原生运行时都在 | 检查登录态（`doubao login`） |
+| `broken` | npm 包在，`%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe` 缺失 | 重跑安装（postinstall 断网会停在这一步） |
+| `missing` | 两样都没有 | 一键安装 |
+
+约束与边界：
+
+- 安装只允许**本机**发起（`POST/DELETE` 校验 `isLoopback`），局域网设备只能看状态——否则同网段任何设备都能往这台机器写全局 npm 包
+- `PUBLIC_MODE=1` 下 `/api/*` 整体不可用，本功能随之关闭
+- `/api/upstream` 的 `lanes` 与 `enqueueFor(key)` 一一对应，共 7 条独立串行队列；`active` 非空即该通道正在执行，前端据此点亮卡片（空闲时不占位置）
+- 控制台进入「能力 → 上游」时会**自动检查一次登录态**（约 1-2 秒，走 CLI 串行队列）；`state` 为 `logged-in` / `logged-out` / `error` 三种，`error` 表示命令没跑起来而不是没登录
+- 装完会清掉进程内缓存的 CLI 路径，**不需要重启服务**；但 `doubao login` 仍然要用户自己完成一次（登录态在 CLI 本地保存）
+- 安装子进程会**摘掉 `NODE_OPTIONS`**：宿主注入的 `--require` shim 会让 npm 在启动阶段静默退出（表现为「退出码 5、零输出」）
+- 单次安装有 10 分钟看门狗，取消按进程树 kill（`taskkill /T`），避免 postinstall 变成孤儿进程继续占文件锁
+- 已通过 `DOUBAO_CLI` 指定 CLI 路径时禁止安装（会改不动指定路径），接口返回 `can_install:false` 并说明原因
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -576,6 +625,26 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
 - `doubao_effort`：本次推理强度
 - `doubao_session_id`：续接会话
 - `reasoning`：开启思考通道（见下节）
+
+#### 第三方客户端里 model 该填什么
+
+OpenAI 协议强制带 `model` 字段，主流客户端（Cherry Studio、ChatBox、NextChat、Continue 等）新建供应商时都要你手填一个名字。**名字必须来自 `GET /v1/models`**，否则豆包侧会直接失败：
+
+- 省事就填 `auto`（豆包自动选，和你用 CLI 默认行为一致）
+- 指定模型填 `doubao-2-1-turbo` 或某个 `person-*`（如 `person-deepseek-v4-1-flash-261017`）
+- 别名等价：`9` = `auto` = `doubao-auto`；`4` = `doubao-2-1-turbo` = `doubao-turbo`；也支持 `doubao/auto` 这种带 provider 前缀的写法
+- 媒体模型（`doubao-image` / `doubao-video` / `doubao-tts` / `doubao-music`）**不能**用在 `/v1/chat/completions`，会返回 `model_not_chat` 并告诉你该打哪个端点
+
+**「测试连接」通过 ≠ 能对话。** 大多数客户端的连通性测试只发一次 `GET /v1/models`（或甚至只探 TCP），这条路径不启动 CLI 子进程，所以你看到的是 200 和一堆模型 id；真正发消息才会拉起 `doubao` 子进程。名字写错时，CLI 只会以退出码 2 结束、日志里一行 `cli_task_failed`，界面上就表现为「测试通过、一聊就报错」。
+
+自 v1.10.0 起，网关会在把请求交给 CLI 之前用模型清单拦一道，未知名字直接返回：
+
+```json
+{"error":{"type":"model_not_found","requested":"gpt-4o-mini",
+ "available_models":["auto","doubao-2-1-turbo","..."],"hint":"不确定就用 auto"}}
+```
+
+如果名字对、仍然收到豆包侧的「抱歉，发生未知错误暂无响应，您可以稍后再试，或尝试新建任务、切换模型」，那是**豆包服务端的兜底文案**，不是网关产生的。常见成因：账号对该模型没有权限、同一账号触发风控/并发限制、会话被打断。换 `auto` 再试一次，或在控制台「调试 · 运行日志」里看那次 `cli_task_failed` 的时间戳与相邻事件。
 
 ## 思考过程（模拟）
 
