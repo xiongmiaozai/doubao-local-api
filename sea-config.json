@@ -5,6 +5,7 @@
   "useSnapshot": false,
   "useCodeCache": false,
   "assets": {
-    "public/index.html": "public/index.html"
+    "public/index.html": "public/index.html",
+    "public/console-v2.html": "public/console-v2.html"
   }
 }

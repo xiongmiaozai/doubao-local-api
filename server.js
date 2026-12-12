@@ -66,8 +66,11 @@ const LEGACY_KEYS_FILES = [
 ];
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
+// 新版控制台（/v2）。同样要进 SEA assets，否则打包后 exe 里读不到文件、只能回落旧控制台。
+const CONSOLE_V2_FILE = path.join(BASE_DIR, 'public', 'console-v2.html');
+const CONSOLE_V2_ASSET = 'public/console-v2.html';
 
-const VERSION = '1.9.1';
+const VERSION = '1.10.0';
 const STARTED_AT = Date.now();
 // 请求体上限与 /api/info 共用同一个值，避免文档/展示与实际行为漂移。
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
@@ -124,6 +127,23 @@ for (const [level, method] of [['info', 'log'], ['warn', 'warn'], ['error', 'err
 
 // The console page ships as a SEA asset inside the packaged exe, and as a
 // plain file when running from source.
+// /v2 控制台。源码运行读磁盘文件，SEA 打包后从内嵌 asset 取——
+// 与 readIndexHtml 同一套回落顺序，保证 exe 与服务里看到的是同一份页面。
+function readConsoleV2Html() {
+  try {
+    return fs.readFileSync(CONSOLE_V2_FILE, 'utf8');
+  } catch (error) {
+    if (sea) {
+      try {
+        return sea.getAsset(CONSOLE_V2_ASSET, 'utf8');
+      } catch {
+        // fall through
+      }
+    }
+    return null;
+  }
+}
+
 function readIndexHtml() {
   try {
     return fs.readFileSync(INDEX_FILE, 'utf8');
@@ -469,6 +489,399 @@ function doubaoAvailable(bin) {
   }
 }
 
+// ===========================================================================
+// CLI 检测与一键安装
+//
+// 控制台只需要回答两件事：本机到底有没有豆包 CLI？没有能不能直接装好？
+//
+// 检测刻意分两层，因为它们的失败原因完全不同：
+//   1) npm 包（launcher）→ %APPDATA%\npm\node_modules\@bytedance\doubao-cli
+//   2) 原生运行时        → %LOCALAPPDATA%\doubao_cli\app\current\doubao.exe
+// 包里的 postinstall 负责下载运行时。断网时会出现「包装上、运行时没下来」，
+// 这时如果只报「已安装」，用户会对着一个必然报错的网关排查半天。
+//
+// 安装是长任务（要下载几十 MB 的运行时），所以不占用请求：
+// POST 开任务拿 id，前端轮询任务状态读日志。
+// ===========================================================================
+const CLI_PACKAGE = '@bytedance/doubao-cli';
+const CLI_INSTALL_LOG_MAX = 600;
+
+function safeExists(target) {
+  try {
+    return Boolean(target) && fs.existsSync(target);
+  } catch {
+    return false;
+  }
+}
+
+function readJsonVersion(file) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return pkg && pkg.version ? String(pkg.version) : '';
+  } catch {
+    return '';
+  }
+}
+
+function appDataDir(kind) {
+  if (kind === 'local') {
+    return process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  }
+  return process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+}
+
+// 只做路径拼接，不碰文件系统：调用方自己用 safeExists 判断。
+function cliPaths() {
+  const win = process.platform === 'win32';
+  const manifests = [];
+  const shims = [];
+  let binary = '';
+
+  if (win) {
+    const npmDir = path.join(appDataDir('roaming'), 'npm');
+    manifests.push(path.join(npmDir, 'node_modules', CLI_PACKAGE, 'package.json'));
+    shims.push(path.join(npmDir, 'doubao.cmd'), path.join(npmDir, 'doubao.ps1'));
+    binary = path.join(appDataDir('local'), 'doubao_cli', 'app', 'current', 'doubao.exe');
+  } else if (process.platform === 'darwin') {
+    for (const root of ['/usr/local/lib', '/opt/homebrew/lib']) {
+      manifests.push(path.join(root, 'node_modules', CLI_PACKAGE, 'package.json'));
+    }
+    shims.push('/usr/local/bin/doubao', '/opt/homebrew/bin/doubao');
+    binary = path.join(os.homedir(), 'Library', 'Application Support', 'doubao_cli', 'app', 'current', 'doubao');
+  } else {
+    for (const root of ['/usr/local/lib', '/usr/lib', path.join(os.homedir(), '.local', 'lib')]) {
+      manifests.push(path.join(root, 'node_modules', CLI_PACKAGE, 'package.json'));
+    }
+    shims.push('/usr/local/bin/doubao');
+    binary = path.join(
+      process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'),
+      'doubao_cli', 'app', 'current', 'doubao',
+    );
+  }
+  return { manifests, shims, binary };
+}
+
+// npm 的启动方式跟 doubao 一样要挑：Windows 上直接 spawn('npm') 会 EINVAL。
+// 优先 node + npm-cli.js（没有 cmd.exe 的引号问题），退而用 .cmd shim 走 shell。
+let npmRuntimeCache = null;
+function npmRuntime() {
+  if (npmRuntimeCache) return npmRuntimeCache;
+
+  const nodeBin = resolveNodeBinary();
+  const win = process.platform === 'win32';
+  const scripts = [];
+  const shims = [];
+
+  if (win) {
+    const programFiles = [
+      process.env.ProgramFiles || 'C:\\Program Files',
+      process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+    ];
+    for (const base of programFiles) {
+      scripts.push(path.join(base, 'nodejs', 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+    }
+    const npmDir = path.join(appDataDir('roaming'), 'npm');
+    scripts.push(path.join(npmDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+    shims.push(path.join(npmDir, 'npm.cmd'));
+  } else {
+    scripts.push('/usr/local/lib/node_modules/npm/bin/npm-cli.js');
+    scripts.push('/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js');
+    shims.push('/usr/local/bin/npm', '/opt/homebrew/bin/npm');
+  }
+
+  const script = nodeBin ? scripts.find(safeExists) : null;
+  const shim = shims.find(safeExists);
+
+  let runtime = null;
+  if (script) runtime = { command: nodeBin, prefixArgs: [script], shell: false, source: 'npm-cli.js' };
+  else if (shim) runtime = { command: shim, prefixArgs: [], shell: true, quoteArgs: true, source: 'shim' };
+  else if (!win) runtime = { command: 'npm', prefixArgs: [], shell: false, source: 'path' };
+
+  // npm 自己的版本藏在包元数据里，读文件比跑子进程快得多。
+  const versionFiles = [];
+  if (script) versionFiles.push(path.join(path.dirname(script), '..', 'package.json'));
+  versionFiles.push(path.join(appDataDir('roaming'), 'npm', 'node_modules', 'npm', 'package.json'));
+  const version = versionFiles.map(readJsonVersion).find(Boolean) || '';
+
+  npmRuntimeCache = runtime ? { ...runtime, missing: false, version } : { missing: true, version: '' };
+  return npmRuntimeCache;
+}
+
+function resetCliCaches() {
+  for (const provider of Object.values(PROVIDERS)) provider._bin = null;
+  npmRuntimeCache = null;
+}
+
+function cliDetect() {
+  const provider = defaultProvider();
+  const paths = cliPaths();
+  const override = process.env.DOUBAO_CLI || '';
+
+  const manifest = paths.manifests.find(safeExists) || '';
+  const packageVersion = manifest ? readJsonVersion(manifest) : '';
+  const shim = paths.shims.find(safeExists) || '';
+  const runtimePresent = safeExists(paths.binary);
+  const installed = provider.available();
+  const npm = npmRuntime();
+  const nodeBin = resolveNodeBinary();
+
+  // ready   → 网关能把请求交出去
+  // broken  → npm 包在，但原生运行时没下来，调用必然失败
+  // missing → 两样都没有
+  let state = 'missing';
+  if (installed) state = override || runtimePresent ? 'ready' : 'broken';
+
+  const blocked = override
+    ? '已用 DOUBAO_CLI 指定 CLI 路径，安装不会覆盖它。要重装请先去掉该环境变量。'
+    : npm.missing
+      ? '未找到 npm：请先安装 Node.js（自带 npm）后重试。'
+      : '';
+
+  return {
+    ok: true,
+    provider: provider.id,
+    label: provider.label,
+    package: CLI_PACKAGE,
+    state,
+    installed,
+    version: packageVersion,
+    command: (provider.bin() || {}).command || '',
+    command_line: (() => {
+      const bin = provider.bin() || {};
+      if (!bin.command) return '';
+      const args = bin.prefixArgs || [];
+      return args.length ? `${bin.command} ${args.join(' ')}` : bin.command;
+    })(),
+    manifest,
+    shim,
+    runtime: { expected: paths.binary, present: runtimePresent },
+    override,
+    npm: npm.missing
+      ? { available: false }
+      : { available: true, version: npm.version, command: npm.command, source: npm.source },
+    node: { path: nodeBin || '', version: process.version },
+    can_install: !blocked,
+    blocked_reason: blocked,
+    install_command: `npm install -g "${CLI_PACKAGE}"`,
+    login_command: 'doubao login',
+    install: cliInstallJob ? cliInstallSnapshot(cliInstallJob) : { state: 'idle' },
+  };
+}
+
+let cliInstallJob = null;
+
+function appendCliLog(job, text) {
+  const lines = String(text || '').split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    job.lines.push(line.length > 800 ? `${line.slice(0, 800)}…` : line);
+  }
+  if (job.lines.length > CLI_INSTALL_LOG_MAX) {
+    job.dropped += job.lines.length - CLI_INSTALL_LOG_MAX;
+    job.lines.splice(0, job.lines.length - CLI_INSTALL_LOG_MAX);
+  }
+}
+
+function cliInstallSnapshot(job) {
+  return {
+    id: job.id,
+    state: job.state,
+    package: CLI_PACKAGE,
+    target: job.target,
+    command: job.display,
+    started_at: new Date(job.startedAt).toISOString(),
+    elapsed_ms: Date.now() - job.startedAt,
+    finished_at: job.finishedAt ? new Date(job.finishedAt).toISOString() : null,
+    code: job.code,
+    error: job.error,
+    dropped_lines: job.dropped,
+    log: job.lines.join('\n'),
+  };
+}
+
+function cliRequestError(message, status) {
+  return Object.assign(new Error(message), { status });
+}
+
+// 安装子进程的环境：从服务进程继承，但必须摘掉 NODE_OPTIONS。
+// 它经常被宿主注入 --require（各类运行时 shim），一路传给 npm 会让
+// node 在启动阶段就退出（表现为「npm 退出码 5、没有任何输出」），
+// 用户看到的是「点了安装没反应」。证书路径则保留，它不影响执行。
+function npmInstallEnv() {
+  const env = { ...process.env };
+  delete env.NODE_OPTIONS;
+  env.npm_config_loglevel = 'info';
+  env.npm_config_fund = 'false';
+  env.npm_config_audit = 'false';
+  env.npm_config_progress = 'false';
+  return env;
+}
+
+function startCliInstall(options = {}) {
+  if (cliInstallJob && cliInstallJob.state === 'running') {
+    throw cliRequestError('已经有一个安装任务在跑，等它结束或先取消。', 409);
+  }
+  if (process.env.DOUBAO_CLI) {
+    throw cliRequestError('已用 DOUBAO_CLI 指定 CLI 路径，安装不会覆盖它。要重装请先去掉该环境变量。', 400);
+  }
+  const npm = npmRuntime();
+  if (npm.missing) throw cliRequestError('未找到 npm：请先安装 Node.js（自带 npm）后再试。', 503);
+
+  const targetVersion = typeof options.version === 'string' ? options.version.trim() : '';
+  if (targetVersion && !/^[0-9A-Za-z.\-]{1,32}$/.test(targetVersion)) {
+    throw cliRequestError('version 只能包含数字、字母、点和横线。', 400);
+  }
+  const target = targetVersion ? `${CLI_PACKAGE}@${targetVersion}` : CLI_PACKAGE;
+
+  const args = ['install', '--global', target, '--no-fund', '--no-audit', '--progress=false'];
+  const registry = typeof options.registry === 'string' ? options.registry.trim() : '';
+  if (registry) {
+    if (!/^https?:\/\/[^\s"']+$/.test(registry)) throw cliRequestError('registry 必须是 http(s) 地址。', 400);
+    args.push('--registry', registry);
+  }
+
+  const full = npm.prefixArgs && npm.prefixArgs.length ? [...npm.prefixArgs, ...args] : args;
+  const display = `npm ${args.join(' ')}`;
+
+  const job = {
+    id: crypto.randomBytes(6).toString('hex'),
+    state: 'running',
+    startedAt: Date.now(),
+    finishedAt: 0,
+    code: null,
+    error: '',
+    target,
+    display,
+    lines: [],
+    dropped: 0,
+    buffer: '',
+    child: null,
+  };
+  cliInstallJob = job;
+  appendCliLog(job, `$ ${display}`);
+
+  let child;
+  try {
+    child = spawn(npm.command, npm.quoteArgs ? full.map(quoteShellArg) : full, {
+      shell: npm.shell,
+      windowsHide: true,
+      env: npmInstallEnv(),
+    });
+  } catch (error) {
+    job.state = 'failed';
+    job.finishedAt = Date.now();
+    job.error = error.message;
+    appendCliLog(job, `无法启动 npm：${error.message}`);
+    throw cliRequestError(`无法启动 npm：${error.message}`, 500);
+  }
+
+  job.child = child;
+  // 一次安装要下载几十 MB 运行时，正常 1-3 分钟。设个上限，
+  // 免得网络半死时任务永远停在 running，按钮一直转圈且无法再次安装。
+  job.watchdog = setTimeout(() => {
+    if (job.state !== 'running') return;
+    job.state = 'failed';
+    job.error = '安装超时（超过 10 分钟未完成），已中止。可重试或到终端手动执行。';
+    job.finishedAt = Date.now();
+    appendCliLog(job, `— ${job.error}`);
+    if (job.child && job.child.pid) {
+      if (process.platform === 'win32') {
+        execFile('taskkill', ['/pid', String(job.child.pid), '/T', '/F'], { windowsHide: true }, () => {});
+      } else {
+        try { job.child.kill('SIGTERM'); } catch {}
+      }
+    }
+  }, 10 * 60 * 1000);
+  if (job.watchdog.unref) job.watchdog.unref();
+  const feed = (chunk) => {
+    job.buffer += chunk;
+    const parts = job.buffer.split(/\r?\n/);
+    job.buffer = parts.pop() || '';
+    appendCliLog(job, parts.join('\n'));
+  };
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', feed);
+  child.stderr.on('data', feed);
+
+  child.on('error', (error) => {
+    job.error = error.message;
+    appendCliLog(job, `npm 运行失败：${error.message}`);
+  });
+
+  child.on('close', (code) => {
+    if (job.watchdog) { clearTimeout(job.watchdog); job.watchdog = null; }
+    job.code = code;
+    job.finishedAt = Date.now();
+    job.child = null;
+    if (job.buffer.trim()) appendCliLog(job, job.buffer);
+    job.buffer = '';
+    if (job.state === 'cancelled') {
+      appendCliLog(job, `— 安装已取消（退出码 ${code}）`);
+      return;
+    }
+    // 新版 CLI 已落盘：清掉进程内缓存的路径，让下一次调用用新命令。
+    resetCliCaches();
+    if (code !== 0) {
+      job.state = 'failed';
+      job.error = job.error || `npm 退出码 ${code}`;
+      // npm 一行都没输出就退出，几乎不是包本身的问题，而是环境先挡住了
+      // （网络被拦、registry 不可达、沙箱限制）。这时把「怎么自己查」写清楚，
+      // 比只报一个退出码有用。
+      if (!job.lines.length || job.lines.length <= 1) {
+        job.error += '：npm 没有输出就退出了，多半是网络或 registry 被拦。把日志标题旁的命令复制到终端执行，可看到详细报错。';
+      }
+      appendCliLog(job, `— 安装失败：${job.error}`);
+      return;
+    }
+    const probe = cliDetect();
+    if (probe.state === 'ready') {
+      job.state = 'done';
+      appendCliLog(job, `— 安装完成：${probe.label}${probe.version ? ` ${probe.version}` : ''} 已就绪，下一步执行 ${probe.login_command}`);
+    } else if (probe.state === 'broken') {
+      job.state = 'failed';
+      job.error = 'npm 包已装好，但原生运行时没下载成功（postinstall 失败）。多半是网络中断，重试一次即可。';
+      appendCliLog(job, `— ${job.error}`);
+    } else {
+      job.state = 'failed';
+      job.error = 'npm 返回成功但仍检测不到 CLI：确认 npm 全局 bin 在 PATH 上，或重启本服务后再试。';
+      appendCliLog(job, `— ${job.error}`);
+    }
+    console.log(`[cli-install] ${job.state} code=${code} target=${target}`);
+  });
+
+  console.log(`[cli-install] 开始 ${display}`);
+  return cliInstallSnapshot(job);
+}
+
+function cancelCliInstall() {
+  const job = cliInstallJob;
+  if (!job) throw cliRequestError('没有安装任务。', 404);
+  // 已经结束的任务只做「收起」：日志留在控制台后台没有意义，
+  // 但用户不该为了清掉一块旧日志去重启服务。
+  if (job.state !== 'running') {
+    cliInstallJob = null;
+    return { state: 'idle' };
+  }
+  job.state = 'cancelled';
+  job.finishedAt = Date.now();
+  if (job.watchdog) { clearTimeout(job.watchdog); job.watchdog = null; }
+  const child = job.child;
+  if (!child) {
+    appendCliLog(job, '— 安装已取消');
+    return cliInstallSnapshot(job);
+  }
+  // npm 会再 fork 出子进程（postinstall 的 node），必须按进程树杀，
+  // 否则原生命令会变成孤儿继续下载，下一次安装直接撞文件锁。
+  if (process.platform === 'win32' && child.pid) {
+    execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
+  } else {
+    try { child.kill('SIGTERM'); } catch {}
+  }
+  appendCliLog(job, '— 已请求取消，正在终止 npm 进程树');
+  return cliInstallSnapshot(job);
+}
+
 const doubaoProvider = {
   id: 'doubao',
   label: '豆包 CLI',
@@ -534,6 +947,19 @@ const doubaoProvider = {
 };
 
 const PROVIDERS = { [doubaoProvider.id]: doubaoProvider };
+
+// 上游页要展示的并发通道。key 就是 enqueueFor 的 key——
+// 每条通道各有一条独立串行队列，一条卡住不会拖住别的。
+// 顺序 = 页面上「忙的时候谁先亮」的顺序，按使用频率排。
+const UPSTREAM_LANES = [
+  { key: 'doubao', label: '对话', note: '文本 · 模型列表' },
+  { key: 'doubao-image', label: '图像', note: '豆包图像' },
+  { key: 'doubao-video', label: '视频', note: '豆包视频' },
+  { key: 'doubao-audio', label: '语音', note: '豆包语音' },
+  { key: 'dreamina', label: '即梦', note: '画布出图' },
+  { key: 'dreamina-video', label: '即梦视频', note: '' },
+  { key: 'dreamina-audio', label: '即梦语音', note: '' },
+];
 const DEFAULT_PROVIDER_ID = (process.env.DOUBAO_PROVIDER || 'doubao').toLowerCase();
 
 function defaultProvider() {
@@ -590,6 +1016,40 @@ function chatModelPublicId(raw) {
   const id = typeof raw === 'string' ? raw.trim() : '';
   if (!id) return id;
   return CHAT_MODEL_CANONICAL[id] || id;
+}
+
+// 未知模型的代价太高：CLI 对不认识的 --model 只会以退出码 2 结束，日志里只有一行
+// cli_task_failed，调用方完全看不出是模型名写错了。缓存里有清单就先挡下来，
+// 缓存空着（还没拉过 /v1/models）就放行，不误伤。
+function knownChatModel(provider, model) {
+  const cached = modelCache.get(provider.id);
+  if (!cached || !Array.isArray(cached.data) || !cached.data.length) return true;
+  const want = String(model || '').trim().toLowerCase();
+  if (!want) return true;
+  const wantAlias = String(chatModelAlias(want)).toLowerCase();
+  return cached.data.some((item) => {
+    const id = String(item.id || '').toLowerCase();
+    return id === want || id === wantAlias || String(chatModelPublicId(item.id)).toLowerCase() === want;
+  });
+}
+
+function modelNotFoundError(provider, requested, cached) {
+  const available = (cached && Array.isArray(cached.data) ? cached.data : [])
+    .map((item) => chatModelPublicId(item.id))
+    .filter(Boolean)
+    .slice(0, 40);
+  return mediaError(
+    `没有这个模型：${requested}。豆包 CLI 只认 /v1/models 里的名字，写错会直接失败且不给原因。`,
+    404,
+    'model_not_found',
+    {
+      requested,
+      provider: provider.id,
+      available_models: available,
+      hint: '把 model 换成 available_models 里任意一个；不确定就用 auto（由豆包自动选）。',
+      models_url: '/v1/models',
+    },
+  );
 }
 
 // 控制台「上游」页用的状态快照。
@@ -2839,6 +3299,13 @@ function completionId() {
 
 async function handleCompletion(req, res, body) {
   const chatStartedAt = Date.now();
+  // 客户端带了 tools 说明它是 agent 客户端（WorkBuddy / Cline / Continue 之类）。
+  // 本网关只把提示词交给豆包 CLI，没有 function calling，这些定义会被静默丢掉——
+  // 结果是"能回话但永远不调用工具"，从外面看就是 agent 不干活。这里明确留痕。
+  if (Array.isArray(body.tools) && body.tools.length) {
+    const names = body.tools.slice(0, 8).map((t) => (t && t.function && t.function.name) || '?').join(', ');
+    console.warn(`客户端请求了 ${body.tools.length} 个工具（${names}），本网关不支持 function calling，已忽略`);
+  }
   // Never let a remote caller choose where the local CLI runs.
   const cwd = validateCwd(PUBLIC_MODE ? DEFAULT_CWD : (body.doubao_cwd || req.headers['x-doubao-cwd']));
   // 开启思考通道时，提示词末尾追加一段格式约定，网关再把 <analysis> 拆出来。
@@ -2872,6 +3339,9 @@ async function handleCompletion(req, res, body) {
   // 别名翻译：doubao-auto → 9、doubao-2-1-turbo → 4。
   // 真正传给 --model 的必须是上游 id，别名只活在网关这一层。
   const model = chatModelAlias(routed.model);
+  if (!knownChatModel(provider, model)) {
+    throw modelNotFoundError(provider, routed.model, modelCache.get(provider.id));
+  }
   const sessionField = `${provider.id}_session_id`;
   const effort = body.doubao_effort || DEFAULT_EFFORT;
   const rawSession = body[sessionField] || body.doubao_session_id || req.headers['x-doubao-session-id'] || '';
@@ -3055,9 +3525,13 @@ async function handleModels(req, res, forceRefresh = false, provider = defaultPr
   // 有旧数据就先给旧数据、刷新放后台：
   // 一个卡住的对话不该让「读模型列表」也跟着排队几分钟。
   if (!forceRefresh && cached && cached.data) {
-    refreshModels(provider).catch((error) => {
-      console.error(`后台刷新模型列表失败（${provider.id}）：${error.message}`);
-    });
+    // 正在装 CLI 时不刷新：npm 会短暂换掉全局包目录，这期间的 CLI 子进程
+    // 必然失败（退出码 5），日志里只会多出一串无意义的报错，缓存也是好的。
+    if (!(cliInstallJob && cliInstallJob.state === 'running')) {
+      refreshModels(provider).catch((error) => {
+        console.error(`后台刷新模型列表失败（${provider.id}）：${error.message}`);
+      });
+    }
     return sendJson(res, 200, withMediaModels({ object: 'list', data: cached.data, cached: true, stale: true }));
   }
   const data = await refreshModels(provider);
@@ -3273,10 +3747,29 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    // 根路径 = 新版控制台（原 /v2 已转正）。页面缺失（未拷文件 / 未内嵌 SEA）时
+    // 自动回落旧控制台，行为与上线前一致，不会白屏。
     if (url.pathname === '/' && req.method === 'GET') {
-      const html = readIndexHtml();
+      const html = readConsoleV2Html();
+      if (html) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(html);
+      }
+      console.log('未找到 public/console-v2.html（或未内嵌到 SEA），控制台回落到旧版');
+      const legacy = readIndexHtml();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(html);
+      return res.end(legacy);
+    }
+    // 旧版控制台留在 /classic，用于对照与回滚。
+    if ((url.pathname === '/classic' || url.pathname === '/classic/') && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(readIndexHtml());
+    }
+    // 老书签/老链接兼容：/v2 永久指向根路径。
+    if ((url.pathname === '/v2' || url.pathname === '/v2/') && req.method === 'GET') {
+      if (PUBLIC_MODE) return sendJson(res, 404, { error: { message: '未找到接口', type: 'not_found' } });
+      res.writeHead(302, { Location: '/' });
+      return res.end();
     }
     // 媒体产物：图片/视频生成后落在 MEDIA_DIR，按文件名对外提供。
     // PUBLIC_MODE 下不暴露任何用户产物；basename 防目录穿越。
@@ -3574,11 +4067,95 @@ const server = http.createServer(async (req, res) => {
 
     // 多上游：目前只有 doubao 一个 provider，接口先留好，
     // 之后新增 CLI 只需往 PROVIDERS 里加一项，前端不用改。
+    // --- CLI 检测与一键安装 ---------------------------------------------------
+    // 检测只读文件系统，不起子进程：控制台每次进「上游」都要调，必须快。
+    if (url.pathname === '/api/cli/detect' && req.method === 'GET') {
+      return sendJson(res, 200, cliDetect());
+    }
+    // 装软件到本机这件事只允许本机发起；局域网设备最多能看状态，
+    // 否则同一网段的任何设备都能往这台机器写全局 npm 包。
+    if (url.pathname === '/api/cli/install' && req.method === 'POST') {
+      if (!isLoopback(req)) {
+        return sendJson(res, 403, { error: { message: '只允许在本机触发安装', type: 'local_only' } });
+      }
+      if (REQUIRE_AUTH && !authorized(req)) {
+        return sendJson(res, 401, { error: { message: 'API Key 无效', type: 'invalid_api_key' } });
+      }
+      const body = await readBody(req);
+      return sendJson(res, 202, { ok: true, install: startCliInstall(body || {}) });
+    }
+    if (url.pathname === '/api/cli/install' && req.method === 'DELETE') {
+      if (!isLoopback(req)) {
+        return sendJson(res, 403, { error: { message: '只允许在本机取消安装', type: 'local_only' } });
+      }
+      return sendJson(res, 200, { ok: true, install: cancelCliInstall() });
+    }
+    const cliInstallMatch = url.pathname.match(/^\/api\/cli\/install\/([a-f0-9]{6,64})$/);
+    if (cliInstallMatch && req.method === 'GET') {
+      if (!cliInstallJob || cliInstallJob.id !== cliInstallMatch[1]) {
+        return sendJson(res, 404, { error: { message: '没有这个安装任务', type: 'not_found' } });
+      }
+      return sendJson(res, 200, { ok: true, install: cliInstallSnapshot(cliInstallJob) });
+    }
+
     if (url.pathname === '/api/providers' && req.method === 'GET') {
       return sendJson(res, 200, {
         default_provider: defaultProvider().id,
         providers: providerStatus(),
         routing: 'model 支持 "provider/model" 前缀（如 doubao/pro），不带前缀走默认 provider',
+      });
+    }
+
+    // 上游页一次拿全：通道占用、路由、上游状态。
+    // 拆成三个请求让前端自己拼，迟早拼出「页面说的和服务做的不一致」。
+    if (url.pathname === '/api/upstream' && req.method === 'GET') {
+      const primary = defaultProvider().id;
+      const cached = modelCache.get(primary);
+      const active = new Map(runningSnapshot().map((item) => [item.provider, item]));
+      const lanes = UPSTREAM_LANES.map((lane) => {
+        const hit = active.get(lane.key);
+        active.delete(lane.key);
+        return {
+          key: lane.key,
+          label: lane.label,
+          note: lane.note || '',
+          active: hit
+            ? { label: hit.label || '', elapsed_ms: hit.elapsedMs, waited_ms: hit.waitedMs }
+            : null,
+        };
+      });
+      // 代码里新加了通道而这里忘了登记，也要让它自己冒出来，不能静默吞掉
+      for (const [key, hit] of active) {
+        lanes.push({
+          key,
+          label: key,
+          note: '',
+          active: { label: hit.label || '', elapsed_ms: hit.elapsedMs, waited_ms: hit.waitedMs },
+        });
+      }
+      return sendJson(res, 200, {
+        default_provider: primary,
+        providers: providerStatus(),
+        lanes,
+        routing: {
+          default_provider: primary,
+          prefix: `${primary}/<model>`,
+          note: '带 provider/model 前缀按前缀路由，不带前缀走默认上游',
+        },
+        // 跟 /v1/models 报同一个数：只算 provider 自己那份会显示 18，
+        // 而模型页是 23，用户会以为哪边漏了。
+        model_count: (() => {
+          // 缓存还没建起来时宁可回 null，也不要报「5 个模型」——
+          // 那 5 个只是媒体端点，会让人以为上游只剩 5 个模型。
+          const base = cached && cached.data ? cached.data : [];
+          if (!base.length) return null;
+          const seen = new Set(base.map((m) => m.id));
+          return base.length + mediaModelEntries().filter((m) => !seen.has(m.id)).length;
+        })(),
+        model_cache_age_ms: cached ? Date.now() - cached.at : null,
+        last_error: stats.lastError || null,
+        inflight: stats.inflight,
+        uptime_ms: Date.now() - STARTED_AT,
       });
     }
 
@@ -3742,12 +4319,22 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, source: 'none' });
     }
     if (url.pathname === '/api/cli-status' && req.method === 'GET') {
+      // state 把三件事分开：确实登录了 / 确实没登录 / 命令根本没跑起来。
+      // 只回 {ok:false} 会让控制台把「沙箱拦了网络」显示成「未登录」，
+      // 用户于是去登录一个装得好好的 CLI。
       try {
         const provider = defaultProvider();
         const output = await enqueueFor(provider.id, () => runAuthStatus(provider), 'auth');
-        return sendJson(res, 200, { ok: true, output: output.stdout.trim() || output.stderr.trim() });
+        const text = (output.stdout || '').trim() || (output.stderr || '').trim();
+        const loggedIn = /登录成功|已登录|已通过验证|logged[ -]?in|authenticated/i.test(text);
+        const loggedOut = /未登录|请先登录|not logged[ -]?in|未授权|unauthenticated|login required/i.test(text);
+        return sendJson(res, 200, {
+          ok: true,
+          state: loggedIn ? 'logged-in' : loggedOut ? 'logged-out' : 'unknown',
+          output: text,
+        });
       } catch (error) {
-        return sendJson(res, 200, { ok: false, output: error.message });
+        return sendJson(res, 200, { ok: false, state: 'error', output: error.message });
       }
     }
     if (url.pathname === '/health' && req.method === 'GET') {
@@ -4137,7 +4724,35 @@ const MAX_LISTEN_RETRIES = process.env.DOUBAO_START_RETRY === '1' ? 15 : 0;
 
 // A packaged exe is usually started by double-click, so a startup failure must
 // not close the console window before the message can be read.
-server.on('error', (error) => {
+// 双击 exe 最常见的失败：上一份实例还在（或同时开着源码版），新进程抢不到端口，
+// 控制台窗口一闪就关，用户看到的其实还是旧进程的页面。
+// 抢不到端口时先问一句在跑的是谁，确认是自己人就把浏览器指过去，别让人对着黑窗口发呆。
+function probeRunningConsole() {
+  return new Promise((resolve) => {
+    const probe = http.get({ host: '127.0.0.1', port: PORT, path: '/api/info', timeout: 800 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        if (body.length < 65536) body += chunk;
+      });
+      res.on('end', () => {
+        try {
+          const info = JSON.parse(body);
+          resolve(info && info.version ? info : null);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    probe.on('timeout', () => {
+      probe.destroy();
+      resolve(null);
+    });
+    probe.on('error', () => resolve(null));
+  });
+}
+
+server.on('error', async (error) => {
   if (error && error.code === 'EADDRINUSE' && listenAttempts < MAX_LISTEN_RETRIES) {
     listenAttempts += 1;
     console.log(`端口 ${PORT} 尚未释放，400ms 后重试（${listenAttempts}/${MAX_LISTEN_RETRIES}）…`);
@@ -4148,6 +4763,15 @@ server.on('error', (error) => {
     ? `端口 ${PORT} 已被占用：可能已有一个实例在运行，或改用 PORT=其他端口 启动。`
     : `启动失败：${error && error.message ? error.message : error}`;
   console.error(hint);
+  if (error && error.code === 'EADDRINUSE') {
+    const running = await probeRunningConsole();
+    if (running) {
+      // 版本不同就要说清楚：用户看到的页面可能是旧进程的，别让他以为新版没生效。
+      console.error(`端口上已经有一份本服务在跑（v${running.version}）。已为你打开它的控制台；`);
+      console.error(`要换成刚启动的这一份，先结束旧进程（任务管理器里的 node.exe / doubao-api.exe）再试。`);
+      openBrowser(`http://127.0.0.1:${PORT}/`);
+    }
+  }
   if (IS_SEA && process.stdin.isTTY) {
     console.error('按回车键关闭窗口…');
     process.stdin.resume();
