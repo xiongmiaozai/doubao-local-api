@@ -663,9 +663,40 @@ function mediaModelEntries() {
     capability: MEDIA_MODEL_META[kind].capability,
     // 显式告诉客户端：这不是对话模型，别塞给 chat/completions。
     modality: kind === 'video' ? 'video' : (kind === 'tts' || kind === 'music' ? 'audio' : 'image'),
-    endpoint: kind === 'video' ? '/v1/videos'
-      : (kind === 'tts' ? '/v1/audio/speech' : (kind === 'music' ? '/v1/audio/music' : '/v1/images/generations')),
+    endpoint: mediaEndpointFor(kind),
   }));
+}
+
+// 每种媒体能力对应的端点，报错和模型清单都从这里取，避免三处各写一份三元表达式。
+function mediaEndpointFor(kind) {
+  switch (kind) {
+    case 'video': return '/v1/videos';
+    case 'tts': return '/v1/audio/speech';
+    case 'music': return '/v1/audio/music';
+    case 'image':
+    case 'imageEdit': return '/v1/images/generations';
+    default: return null;
+  }
+}
+
+// 媒体端点共享的模型校验：传了别的能力的模型就明确拒绝。
+// 不校验的话，doubao-image 打到 /v1/videos 会被静默忽略并真的去生成视频——
+// 既烧额度，又让人以为模型选择生效了。
+function ensureMediaModel(rawModel, expectedKinds, currentEndpoint) {
+  const kind = mediaModelKind(rawModel);
+  if (!kind || expectedKinds.includes(kind)) return kind;
+  const meta = MEDIA_MODEL_META[kind];
+  throw mediaError(
+    `模型 ${rawModel} 是${meta.label}，不能用在 ${currentEndpoint}`,
+    400,
+    'model_capability_mismatch',
+    {
+      capability: meta.capability,
+      endpoint: mediaEndpointFor(kind),
+      expected_capabilities: expectedKinds.map((k) => MEDIA_MODEL_META[k].capability),
+      expected_models: expectedKinds.map((k) => MEDIA_MODEL_IDS[k]),
+    },
+  );
 }
 
 // 视频 / 音频也支持走豆包原生能力（实测可用）：
@@ -1778,6 +1809,8 @@ function buildVideoArgs(options) {
 async function submitVideoJob(options) {
   const prompt = typeof options.prompt === 'string' ? options.prompt.trim() : '';
   if (!prompt) throw mediaError('prompt 不能为空', 400, 'invalid_request_error');
+  // 传了图片/音频的模型名就明确拒绝：不校验会被静默忽略，然后真的去生成视频。
+  ensureMediaModel(options.model, ['video'], '/v1/videos');
   const duration = normalizeVideoDuration(options.duration);
   const refs = normalizeFrameRefs(options.image, options.lastFrame);
   let mode = typeof options.mode === 'string' ? options.mode.trim() : '';
@@ -1996,6 +2029,8 @@ function audioFailure(result, label) {
 async function synthesizeSpeech(options) {
   const input = typeof options.input === 'string' ? options.input.trim() : '';
   if (!input) throw mediaError('input 不能为空（要朗读的文本）', 400, 'invalid_request_error');
+  // 只有 tts 能力能进这个端点；图片/视频/音乐的模型名一律拒绝。
+  ensureMediaModel(options.model, ['tts'], '/v1/audio/speech');
   const provider = (typeof options.provider === 'string' && options.provider.trim()
     ? options.provider.trim()
     : MEDIA_AUDIO_PROVIDER).toLowerCase();
@@ -2076,6 +2111,8 @@ async function synthesizeSpeech(options) {
 async function submitMusicJob(options) {
   const prompt = typeof options.prompt === 'string' ? options.prompt.trim() : '';
   if (!prompt) throw mediaError('prompt 不能为空（音乐描述或歌词要求）', 400, 'invalid_request_error');
+  // 音乐端点只认 music 能力；tts 和 music 同属 audio 但端点不同，也要挡住。
+  ensureMediaModel(options.model, ['music'], '/v1/audio/music');
   const provider = (typeof options.provider === 'string' && options.provider.trim()
     ? options.provider.trim()
     : MEDIA_AUDIO_PROVIDER).toLowerCase();
@@ -2784,7 +2821,8 @@ async function handleCompletion(req, res, body) {
       'model_not_chat',
       {
         capability: MEDIA_MODEL_META[mediaKind].capability,
-        hint: `请把请求打到 ${MEDIA_MODEL_META[mediaKind].capability.startsWith('video') ? '/v1/videos' : (mediaKind === 'image' || mediaKind === 'imageEdit' ? '/v1/images/generations' : (mediaKind === 'music' ? '/v1/audio/music' : '/v1/audio/speech'))}`,
+        endpoint: mediaEndpointFor(mediaKind),
+        hint: `请把请求打到 ${mediaEndpointFor(mediaKind)}`,
         models_url: '/v1/models',
       },
     );
@@ -3700,21 +3738,7 @@ const server = http.createServer(async (req, res) => {
         //   doubao-image / doubao-image-edit / seedream_* 都归为图片能力
         // 一旦传了视频/音频的模型名，明确拒绝，避免静默出一张图让人误解。
         const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
-        const kind = mediaModelKind(requestedModel);
-        if (kind && kind !== 'image' && kind !== 'imageEdit') {
-          throw mediaError(
-            `模型 ${requestedModel} 是${MEDIA_MODEL_META[kind].label}，不是图片生成模型`,
-            400,
-            'model_capability_mismatch',
-            {
-              capability: MEDIA_MODEL_META[kind].capability,
-              endpoint: MEDIA_MODEL_META[kind].capability.startsWith('video')
-                ? '/v1/videos'
-                : (MEDIA_MODEL_META[kind].capability === 'audio.music' ? '/v1/audio/music' : '/v1/audio/speech'),
-              image_models: [MEDIA_MODEL_IDS.image, MEDIA_MODEL_IDS.imageEdit],
-            },
-          );
-        }
+        const kind = ensureMediaModel(requestedModel, ['image', 'imageEdit'], '/v1/images/generations');
         const shared = {
           prompt: body.prompt,
           // 即梦通道要的是真实模型名（seedream_5.5）；网关别名对它无意义，
