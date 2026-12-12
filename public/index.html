@@ -1293,9 +1293,13 @@
     grid.innerHTML = list.map((m) => {
       const efforts = Array.isArray(m.efforts) ? m.efforts : [];
       const chips = efforts.slice(0, 4).map((e) => '<span class="tag">' + escapeHtml(String(e)) + '</span>').join('');
-      // 数字 id（9 / 4）带别名，卡片上直接标出可读写法。
+      // 纯数字 id（9 / 4）已由网关换成可读 id（auto / doubao-2-1-turbo），
+      // 上游数字挂在 upstream_id 上，旧写法留在 aliases 里。
       const aliases = Array.isArray(m.aliases) ? m.aliases : [];
-      const aliasChips = aliases.map((a) => '<span class="tag ok">' + escapeHtml(String(a)) + '</span>').join('');
+      const aliasChips = aliases.length
+        ? '<span class="muted" style="font-size:11px">别名</span>' +
+          aliases.map((a) => '<span class="tag ok">' + escapeHtml(String(a)) + '</span>').join('')
+        : '';
       // 媒体模型是网关注册的能力入口，不能拿去跑对话，按钮换成「端点」提示。
       const media = Boolean(m.capability);
       const foot = media
@@ -1306,7 +1310,9 @@
       return '<div class="model">' +
         '<div class="m-top"><span class="m-name">' + escapeHtml(m.name || m.id) + '</span>' +
         (m.is_default ? '<span class="tag ok">默认</span>' : '') + '</div>' +
-        '<div class="m-id">' + escapeHtml(m.id) + '</div>' +
+        '<div class="m-id">' + escapeHtml(m.id) +
+        (m.upstream_id ? ' <span class="muted">← 上游 ' + escapeHtml(String(m.upstream_id)) + '</span>' : '') +
+        '</div>' +
         (chips ? '<div class="chips">' + chips + '</div>' : '') +
         (aliasChips ? '<div class="chips">' + aliasChips + '</div>' : '') +
         '<div class="m-foot">' + foot + '</div>' +
@@ -1321,7 +1327,9 @@
     // 选中会被后端 400 拒掉，所以这里只列真正的对话模型。
     const chatModels = state.models.filter((m) => !m.capability);
     select.innerHTML = '<option value="">自动（CLI 默认）</option>' + chatModels.map((m) => {
-      const label = m.name ? m.name + ' · ' + m.id : m.id;
+      // 名字和 id 是同一个词（Auto / auto）时不重复显示，只留名字。
+      const slug = String(m.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+      const label = !m.name ? m.id : (slug === String(m.id).toLowerCase() ? m.name : m.name + ' · ' + m.id);
       return '<option value="' + escapeHtml(m.id) + '">' + escapeHtml(label) + '</option>';
     }).join('');
     if (current && chatModels.some((m) => m.id === current)) select.value = current;

@@ -521,25 +521,25 @@ curl http://127.0.0.1:8787/v1/models
 
 ID 可用 `DOUBAO_IMAGE_MODEL_ID` / `DOUBAO_IMAGE_EDIT_MODEL_ID` / `DOUBAO_VIDEO_MODEL_ID` / `DOUBAO_TTS_MODEL_ID` / `DOUBAO_MUSIC_MODEL_ID` 改名。`GET /api/media/models?type=image|video|audio` 在豆包通道直接返回这份注册表，不需要即梦授权。
 
-#### 数字 id 的别名
+#### 数字 id 改名为可读 id
 
-CLI 返回的对话模型里有两条 `id` 是纯数字，直接写很难读。网关给它们加了一层**别名**（条目上带 `aliases` 字段）：
+CLI 返回的对话模型里有两条 `id` 是纯数字（字节内部编号），直接写既难读又容易让人以为解析出错。网关把它们改名后对外暴露，数字本身降级成别名：
 
-| 上游 id | 名称 | 别名 |
-|---|---|---|
-| `9` | Auto（默认自动选路） | `doubao-auto` |
-| `4` | Doubao 2.1 Turbo | `doubao-2-1-turbo`、`doubao-turbo` |
+| 上游 id | 对外 id | 名称 | 别名（仍可用） |
+|---|---|---|---|
+| `9` | `auto` | Auto（默认自动选路） | `9`、`doubao-auto` |
+| `4` | `doubao-2-1-turbo` | Doubao 2.1 Turbo | `4`、`doubao-turbo` |
 
-别名只活在网关层：收到别名时翻译成上游 id 再交给 CLI，真正透传的永远是 `9` / `4`。响应里的 `model` 会回填**调用方写的那个名字**，方便对照日志：
+`/v1/models` 里这两条会带三个额外字段：`id`（可读名）、`upstream_id`（原始数字）、`aliases`（其它可用写法）。改名只发生在网关层：任何写法都会先翻译成上游 id 再交给 CLI，`--model` 透传的永远是 `9` / `4`。响应里的 `model` 会回填**调用方写的那个名字**，方便对照日志：
 
 ```bash
 curl http://127.0.0.1:8787/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"doubao-auto","messages":[{"role":"user","content":"只回复：收到"}]}'
-# -> {"model":"doubao-auto", ...}
+  -d '{"model":"auto","messages":[{"role":"user","content":"只回复：收到"}]}'
+# -> {"model":"auto", ...}
 ```
 
-别名不额外占用列表条目，也不影响用原始数字 id（`9` / `4` 照常可用）。
+`auto` / `9` / `doubao-auto` 三种写法等价，响应各自回填各自的原写法。改名不额外占用列表条目，老的数字 id 也不会失效。
 
 ### `POST /v1/chat/completions`
 

@@ -67,7 +67,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.9.0';
+const VERSION = '1.9.1';
 const STARTED_AT = Date.now();
 // 请求体上限与 /api/info 共用同一个值，避免文档/展示与实际行为漂移。
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
@@ -553,25 +553,43 @@ function routeModel(rawModel) {
 }
 
 // CLI 的模型清单里有两条纯数字 id（9 = Auto、4 = Doubao 2.1 Turbo），
-// 对人几乎不可读。网关给一层别名：只在收到请求时翻译成上游 id，
-// /v1/models 里仍保留原始条目（另附 aliases 字段），--model 透传的永远是上游 id。
+// 对人几乎不可读。网关把它们改名成可读 id 对外暴露，数字本身降级成别名：
+// 请求里写 auto / 9 / doubao-auto 都能到达上游 9，--model 透传的永远是上游数字 id。
+const CHAT_MODEL_CANONICAL = {
+  9: 'auto',
+  4: 'doubao-2-1-turbo',
+};
 const CHAT_MODEL_ALIASES = {
+  auto: '9',
   'doubao-auto': '9',
   'doubao-2-1-turbo': '4',
   'doubao-turbo': '4',
 };
-// 反查表：上游 id → 它的所有别名，用于 /v1/models 回填。
-const CHAT_MODEL_ALIAS_REVERSE = Object.entries(CHAT_MODEL_ALIASES)
-  .reduce((acc, [alias, id]) => {
-    acc[id] = acc[id] || [];
-    acc[id].push(alias);
-    return acc;
-  }, {});
+// 反查表：上游 id → 对外可用的所有写法（含数字本身，不含正式 id），用于 /v1/models 回填。
+const CHAT_MODEL_NAMES = (() => {
+  const acc = {};
+  Object.keys(CHAT_MODEL_CANONICAL).forEach((id) => {
+    acc[id] = new Set([id]);
+  });
+  Object.entries(CHAT_MODEL_ALIASES).forEach(([alias, id]) => {
+    if (CHAT_MODEL_CANONICAL[id] === alias) return; // 正式 id 不算别名
+    acc[id] = acc[id] || new Set();
+    acc[id].add(alias);
+  });
+  return acc;
+})();
 
 function chatModelAlias(raw) {
   const id = typeof raw === 'string' ? raw.trim() : '';
   if (!id) return id;
   return CHAT_MODEL_ALIASES[id.toLowerCase()] || id;
+}
+
+// 上游数字 id → 对外可读 id；没有映射的原样返回。
+function chatModelPublicId(raw) {
+  const id = typeof raw === 'string' ? raw.trim() : '';
+  if (!id) return id;
+  return CHAT_MODEL_CANONICAL[id] || id;
 }
 
 // 控制台「上游」页用的状态快照。
@@ -2832,7 +2850,8 @@ async function handleCompletion(req, res, body) {
   const basePrompt = messagesToPrompt(body.messages);
   const prompt = reasoning ? withReasoningPrompt(basePrompt) : basePrompt;
   // model 可写成 "provider/model" 指定上游；不带前缀走默认 provider。
-  const routed = routeModel(body.model && body.model !== 'auto' ? body.model : DEFAULT_MODEL);
+  // 注意 "auto" 现在是一个正式的模型 id（CLI 的 9），不再当作「用默认值」的空标记。
+  const routed = routeModel(body.model ? body.model : DEFAULT_MODEL);
   // 媒体模型（doubao-image / doubao-video / doubao-tts / doubao-music）不能走对话端点：
   // 它们不是 CLI 的对话模型，透传 --model 只会得到「模型不存在」。
   const mediaKind = mediaModelKind(routed.model);
@@ -2857,9 +2876,9 @@ async function handleCompletion(req, res, body) {
   const effort = body.doubao_effort || DEFAULT_EFFORT;
   const rawSession = body[sessionField] || body.doubao_session_id || req.headers['x-doubao-session-id'] || '';
   const sessionId = typeof rawSession === 'string' ? rawSession : '';
-  // 响应回填调用方写的名字（doubao-auto），而不是被翻译后的 9，
-  // 这样客户端日志里看到的就是它自己填的那个模型。
-  const requestedLabel = (typeof body.model === 'string' && body.model.trim() && body.model !== 'auto')
+  // 响应回填调用方写的那个名字（auto / 9 / doubao-auto 都按原样回），
+  // 而不是被翻译后的上游数字 id，客户端日志里就不会看到自己没写过的 9。
+  const requestedLabel = (typeof body.model === 'string' && body.model.trim())
     ? body.model.trim()
     : '';
   const modelLabel = requestedLabel || model || provider.ownedBy;
@@ -3011,10 +3030,18 @@ async function handleModels(req, res, forceRefresh = false, provider = defaultPr
   // 对话模型仍走 CLI 枚举 + 缓存，媒体模型是静态注册表，两者拼在一个 list 里。
   const withMediaModels = (payload) => {
     if (!provider || provider.id !== 'doubao') return payload;
-    // 对话模型补 aliases（9 → doubao-auto 之类），让客户端知道可读写法。
+    // 对话模型改写 id：纯数字 id（9 / 4）换成可读 id，数字原样进 aliases。
     const base = (Array.isArray(payload.data) ? payload.data : []).map((item) => {
-      const aliases = item && CHAT_MODEL_ALIAS_REVERSE[item.id];
-      return aliases ? { ...item, aliases } : item;
+      if (!item) return item;
+      const canonical = CHAT_MODEL_CANONICAL[item.id];
+      if (!canonical) return item;
+      const aliases = Array.from(CHAT_MODEL_NAMES[item.id] || []).filter((a) => a !== canonical);
+      return {
+        ...item,
+        id: canonical,
+        upstream_id: item.id,
+        aliases: aliases.length ? aliases : undefined,
+      };
     });
     const seen = new Set(base.map((item) => item && item.id).filter(Boolean));
     const extra = mediaModelEntries().filter((item) => !seen.has(item.id));
@@ -3277,7 +3304,7 @@ const server = http.createServer(async (req, res) => {
         cli: (defaultProvider().bin() || {}).command || null,
         provider: defaultProvider().id,
         providers: providerStatus(),
-        default_model: DEFAULT_MODEL || null,
+        default_model: DEFAULT_MODEL ? chatModelPublicId(DEFAULT_MODEL) : null,
         key_configured: Boolean(currentApiKey()),
         key_source: apiKeySource(),
         key_count: keyStore.keys.length,
@@ -3733,7 +3760,7 @@ const server = http.createServer(async (req, res) => {
         cli: (defaultProvider().bin() || {}).command || null,
         provider: defaultProvider().id,
         cwd: DEFAULT_CWD,
-        default_model: DEFAULT_MODEL || null,
+        default_model: DEFAULT_MODEL ? chatModelPublicId(DEFAULT_MODEL) : null,
         queue_serialized: true,
         queue_mode: 'per-provider',
       });
