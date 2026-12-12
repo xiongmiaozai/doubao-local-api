@@ -362,6 +362,21 @@
   .composer textarea { min-height: 74px; max-height: 200px; }
   .composer-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
   .composer-row .grow { flex: 1; }
+  .payload-report { margin-top: 10px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel-2); }
+  .payload-report.bad { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); background: var(--danger-soft); }
+  .payload-report .pr-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
+  .payload-report .pr-bar { height: 6px; border-radius: 6px; background: var(--panel-3); margin: 9px 0 8px; overflow: hidden; }
+  .payload-report .pr-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 6px; }
+  .payload-report.bad .pr-bar > span { background: var(--danger); }
+  .payload-report .pr-list { font-size: 11.5px; color: var(--muted); line-height: 1.7; word-break: break-all; }
+  .media-state { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; font-size: 12.5px; }
+  .media-state .kv { display: flex; align-items: center; gap: 6px; color: var(--text-2); }
+  .media-state .kv b { color: var(--text); font-weight: 600; }
+  .media-state code { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+  .media-result { margin-top: 14px; display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+  .media-result figure { margin: 0; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--panel-2); }
+  .media-result img { display: block; width: 100%; height: auto; }
+  .media-result figcaption { padding: 6px 10px; font-size: 11px; color: var(--muted); font-family: var(--mono); word-break: break-all; }
   .typing { display: inline-flex; gap: 3px; align-items: center; }
   .typing i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); animation: bounce 1.1s infinite; }
   .typing i:nth-child(2) { animation-delay: .15s; }
@@ -483,6 +498,7 @@
   <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 13.2A8.2 8.2 0 1110.8 3a6.6 6.6 0 0010.2 10.2z"/></symbol>
   <symbol id="i-exit" viewBox="0 0 24 24"><path d="M9 21H6a2 2 0 01-2-2V5a2 2 0 012-2h3"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-8-6 8 6 8-16-8z"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M4 17l5-5 3.5 3.5L16 12l4 4"/></symbol>
   <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v6"/><path d="M15 3v6"/><path d="M6 9h12v3a6 6 0 01-6 6 6 6 0 01-6-6V9z"/><path d="M12 18v3"/></symbol>
 </svg>
 
@@ -500,6 +516,8 @@
       <div class="nav-label">工作台</div>
       <button class="nav-item active" data-page="overview"><svg class="ic"><use href="#i-grid"/></svg>概览</button>
       <button class="nav-item" data-page="models"><svg class="ic"><use href="#i-box"/></svg>模型<span class="count" id="navModelCount">—</span></button>
+      <button class="nav-item" data-page="media"><svg class="ic"><use href="#i-image"/></svg>媒体<span class="count" id="navMediaCount">—</span></button>
+      <button class="nav-item" data-page="providers"><svg class="ic"><use href="#i-plug"/></svg>上游<span class="count" id="navProviderCount">—</span></button>
       <button class="nav-item" data-page="keys"><svg class="ic"><use href="#i-key"/></svg>API 密钥<span class="count" id="navKeyCount">—</span></button>
       <div class="nav-label">调试</div>
       <button class="nav-item" data-page="playground"><svg class="ic"><use href="#i-chat"/></svg>对话测试</button>
@@ -655,6 +673,52 @@
         <div class="hint">模型列表来自 <code>doubao model list</code>，结果缓存 60 秒；「重新拉取」会立即向 CLI 请求最新列表。</div>
       </section>
 
+      <!-- ============ 媒体 ============ -->
+      <section class="page hidden" id="page-media">
+        <section class="card">
+          <div class="card-h">
+            <h2><svg class="ic sm" style="color:var(--accent)"><use href="#i-image"/></svg>图片生成 <span class="sub" id="mediaSub">—</span></h2>
+            <div class="row">
+              <button class="btn sm" id="mediaLogin"><svg class="ic sm"><use href="#i-key"/></svg>授权</button>
+              <button class="btn sm" id="mediaProject"><svg class="ic sm"><use href="#i-plus"/></svg>建画布</button>
+              <button class="btn sm ghost" id="mediaRefresh"><svg class="ic sm"><use href="#i-refresh"/></svg>刷新</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <div class="media-state" id="mediaState"><div class="empty" style="padding:16px 0">加载中…</div></div>
+            <div class="divider"></div>
+            <div class="row" style="gap:8px">
+              <input class="input grow" id="mediaPrompt" placeholder="描述画面，例如：雨夜霓虹街头的橘猫，电影感暖光" />
+              <select class="input" id="mediaSize" style="width:132px">
+                <option value="1024x1024">1:1 · 1024</option>
+                <option value="1792x1024">16:9 · 1792</option>
+                <option value="1024x1792">9:16 · 1792</option>
+              </select>
+              <button class="btn primary" id="mediaGenerate"><svg class="ic sm"><use href="#i-send"/></svg>生成</button>
+            </div>
+            <div class="hint mt-12" id="mediaHint">底层是即梦 CLI：提交 → 等待 → 下载，产物落在本地后按 /media/ 提供。生成前可先用 dry_run 核对命令。</div>
+            <div class="media-result" id="mediaResult"></div>
+          </div>
+        </section>
+        <div class="hint">豆包 CLI 的图片/视频生成是 agent 内置工具（产物是卡片和短链），网关拿不到结构化结果，所以媒体能力单独走即梦官方 CLI。视频与音频接口在后续版本补上。</div>
+      </section>
+
+      <!-- ============ 上游 ============ -->
+      <section class="page hidden" id="page-providers">
+        <section class="card">
+          <div class="card-h">
+            <h2><svg class="ic sm" style="color:var(--accent)"><use href="#i-plug"/></svg>CLI 上游 <span class="sub" id="providerSub">—</span></h2>
+            <button class="btn" id="reloadProviders"><svg class="ic sm"><use href="#i-refresh"/></svg>重新检测</button>
+          </div>
+          <div class="card-b">
+            <div class="models" id="providerGrid"><div class="empty">加载中…</div></div>
+            <div class="divider"></div>
+            <div class="hint" id="providerRouting">—</div>
+          </div>
+        </section>
+        <div class="hint">上游是真正执行任务的命令行工具。每个上游一条独立串行队列，不同上游互不阻塞；新增 CLI 只需在服务端 <code>PROVIDERS</code> 注册表里加一项。</div>
+      </section>
+
       <!-- ============ 密钥 ============ -->
       <section class="page hidden" id="page-keys">
         <section class="card">
@@ -758,6 +822,9 @@
     envKey: null,
     models: [],
     modelFilter: '',
+    providers: null,
+    media: null,
+    mediaBusy: false,
     cli: null,
     online: false,
     busy: false,
@@ -779,6 +846,8 @@
   const PAGE_META = {
     overview: ['概览', '服务状态、接入方式与实时指标'],
     models: ['模型', 'CLI 当前可用的模型列表'],
+    media: ['媒体', '经即梦 CLI 生成图片并保存到本地'],
+    providers: ['上游', '真正执行任务的 CLI 与路由规则'],
     keys: ['API 密钥', '多密钥管理与鉴权状态'],
     playground: ['对话测试', '经本地服务转发到豆包 CLI'],
     logs: ['运行日志', '服务端进程输出'],
@@ -944,6 +1013,8 @@
       history.replaceState(null, '', '#' + page);
     }
     if (page === 'logs') refreshLogs(true);
+    if (page === 'providers' && !state.providers) loadProviders(true);
+    if (page === 'media') loadMedia(true);
   }
 
   // ---------------- 状态同步 ----------------
@@ -1214,6 +1285,148 @@
     renderKeys();
     renderStats();
     renderSnippet();
+  }
+
+  // ---------------- 上游 ----------------
+  async function loadProviders(silent) {
+    try {
+      state.providers = await api('/api/providers');
+      renderProviders();
+    } catch (error) {
+      if (!silent) toast(error.message, 'err');
+    }
+  }
+
+  function renderProviders() {
+    const grid = $('providerGrid');
+    if (!grid) return;
+    const list = (state.providers && state.providers.providers) || [];
+    $('providerSub').textContent = list.length ? list.length + ' 个' : '—';
+    $('navProviderCount').textContent = list.length ? list.filter((p) => p.available).length + '/' + list.length : '—';
+    $('providerRouting').textContent = (state.providers && state.providers.routing) || '—';
+    if (!list.length) {
+      grid.innerHTML = '<div class="empty">没有已注册的上游</div>';
+      return;
+    }
+    grid.innerHTML = list.map((p) => '<div class="model">' +
+      '<div class="m-top"><span class="m-name">' + escapeHtml(p.label || p.id) + '</span>' +
+      '<span class="tag ' + (p.is_default ? 'accent' : 'off') + '">' + (p.is_default ? '默认' : '备用') + '</span></div>' +
+      '<div class="m-id">' + escapeHtml(p.id) + '</div>' +
+      '<div class="chips" style="margin-top:6px">' +
+      '<span class="tag ' + (p.available ? 'ok' : 'warn') + '">' + (p.available ? '已安装' : '未找到') + '</span>' +
+      (p.command ? '<span class="tag off mono" style="font-size:10.5px">' + escapeHtml(p.command) + '</span>' : '') +
+      '</div>' +
+      (!p.available && p.install_hint ? '<div class="hint" style="margin-top:6px;font-size:11px">' + escapeHtml(p.install_hint) + '</div>' : '') +
+      '</div>').join('');
+  }
+
+  // ---------------- 媒体 ----------------
+  async function loadMedia(silent) {
+    try {
+      state.media = await api('/api/media');
+      renderMedia();
+      return state.media;
+    } catch (error) {
+      if (!silent) toast(error.message, 'err');
+      return null;
+    }
+  }
+
+  function renderMedia() {
+    const box = $('mediaState');
+    if (!box) return;
+    const m = state.media;
+    if (!m) {
+      box.innerHTML = '<div class="empty" style="padding:16px 0">无法读取媒体上游状态</div>';
+      return;
+    }
+    const authorized = Boolean(m.authorized);
+    $('mediaSub').textContent = m.available ? ('即梦 ' + (m.version || '?')) : '未安装';
+    $('navMediaCount').textContent = !m.available ? '—' : (authorized ? '就绪' : '待授权');
+    const pill = m.available
+      ? (authorized
+        ? '<span class="pill ok"><span class="dot"></span>已授权</span>'
+        : '<span class="pill warn"><span class="dot"></span>待授权</span>')
+      : '<span class="pill err"><span class="dot"></span>未找到 CLI</span>';
+    box.innerHTML = pill +
+      '<div class="kv">模型 <b>' + escapeHtml(m.image_model || '—') + '</b></div>' +
+      '<div class="kv">积分上限 <b>' + (m.credit_ceiling > 0 ? m.credit_ceiling : '不限') + '</b></div>' +
+      '<div class="kv">超时 <b>' + Math.round((m.timeout_ms || 0) / 1000) + 's</b></div>' +
+      '<div class="kv">画布 <b>' + escapeHtml(m.project_id || '未选择') + '</b></div>' +
+      (m.bin ? '<div class="kv"><code>' + escapeHtml(m.bin) + '</code></div>' : '') +
+      (m.auth_error ? '<div class="kv" style="color:var(--warn)">' + escapeHtml(m.auth_error) + '</div>' : '') +
+      (m.project_error ? '<div class="kv" style="color:var(--warn)">' + escapeHtml(m.project_error) + '</div>' : '');
+  }
+
+  function renderMediaResult(data) {
+    const box = $('mediaResult');
+    if (!box) return;
+    const items = (data && data.data) || [];
+    if (!items.length) {
+      box.innerHTML = '';
+      return;
+    }
+    box.innerHTML = items.map((item) => {
+      const src = item.url || ('data:image/png;base64,' + item.b64_json);
+      const label = item.url || '(base64)';
+      return '<figure><img src="' + escapeHtml(src) + '" alt="生成结果" />' +
+        '<figcaption>' + escapeHtml(label) + '</figcaption></figure>';
+    }).join('');
+  }
+
+  async function mediaLogin() {
+    if (state.mediaBusy) return;
+    state.mediaBusy = true;
+    try {
+      const data = await api('/api/media/login', { method: 'POST' });
+      if (data.url) {
+        $('mediaHint').innerHTML = '授权链接（5 分钟内有效）：<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noreferrer">' + escapeHtml(data.url) + '</a>，浏览器确认后点「刷新」。';
+        toast('已生成授权链接', 'ok');
+      } else {
+        toast('未拿到授权链接，请查看响应', 'err');
+      }
+    } catch (error) {
+      toast(error.message, 'err');
+    } finally {
+      state.mediaBusy = false;
+    }
+  }
+
+  async function mediaCreateProject() {
+    try {
+      const data = await api('/api/media/project', { method: 'POST' });
+      toast('画布已创建：' + (data.project_id || data.name || ''));
+      await loadMedia(true);
+    } catch (error) {
+      toast(error.message, 'err');
+    }
+  }
+
+  async function mediaGenerate() {
+    if (state.mediaBusy) return;
+    const prompt = $('mediaPrompt').value.trim();
+    if (!prompt) { toast('先写一句画面描述', 'err'); return; }
+    if (state.media && !state.media.authorized) { toast('还没授权，点上方「授权」', 'err'); return; }
+    state.mediaBusy = true;
+    $('mediaGenerate').disabled = true;
+    $('mediaHint').textContent = '生成中…（提交 → 等待 → 下载）';
+    try {
+      const data = await api('/v1/images/generations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: prompt, size: $('mediaSize').value, n: 1 }),
+      });
+      renderMediaResult(data);
+      const bytes = (data.files || []).reduce((sum, file) => sum + (file.bytes || 0), 0);
+      $('mediaHint').textContent = '完成：' + (data.data || []).length + ' 张，' + (bytes / 1024 / 1024).toFixed(2) + ' MB，模型 ' + (data.model || '—');
+      refreshStatus();
+    } catch (error) {
+      $('mediaHint').textContent = '生成失败：' + error.message;
+      toast(error.message, 'err');
+    } finally {
+      state.mediaBusy = false;
+      $('mediaGenerate').disabled = false;
+    }
   }
 
   function renderKeys() {
@@ -1554,7 +1767,12 @@
       renderInfo();
       // 先加载密钥再拉模型：/v1/models 会自动带上密钥，顺序反了会被 401。
       await loadKeys();
-      await Promise.all([loadModels().catch(() => {}), loadCliStatus()]);
+      await Promise.all([
+        loadModels().catch(() => {}),
+        loadCliStatus(),
+        loadProviders(true),
+        loadMedia(true),
+      ]);
       await refreshStatus();
       renderSnippet();
       const initial = (location.hash || '').replace('#', '');
@@ -1711,6 +1929,20 @@
           await loadKeys();
           toast('密钥已删除');
         } catch (error) { toast(error.message, 'err'); }
+      }
+    });
+
+    $('reloadProviders').addEventListener('click', () => loadProviders().then(() => toast('已重新检测上游')));
+    $('mediaRefresh').addEventListener('click', () => loadMedia().then((m) => {
+      if (m) toast(m.authorized ? '已授权，可以生成' : '仍未授权');
+    }));
+    $('mediaLogin').addEventListener('click', mediaLogin);
+    $('mediaProject').addEventListener('click', mediaCreateProject);
+    $('mediaGenerate').addEventListener('click', mediaGenerate);
+    $('mediaPrompt').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        mediaGenerate();
       }
     });
 

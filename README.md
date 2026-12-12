@@ -93,6 +93,11 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 | `POST /api/key` | 旧接口：生成新密钥并设为当前 |
 | `DELETE /api/key` | 旧接口：清除全部密钥 |
 | `GET /api/cli-status` | 执行 `doubao auth status --verify`，返回登录状态 |
+| `POST /api/check-payload` | 提示词长度预检：传入与 chat 相同的请求体，返回总字符数、每条消息占比、是否超过 CLI 的 262144 上限 |
+| `GET /api/providers` | 上游 CLI 列表：可执行路径、是否可用、默认上游、`provider/model` 路由说明 |
+| `GET /api/media` | 图片上游（即梦 CLI）状态：版本、授权、画布 ID、模型与积分上限 |
+| `POST /api/media/login` | 发起即梦授权，返回可在浏览器打开的授权链接 |
+| `POST /api/media/project` | 当前账号下没有画布时，创建一个并设为当前画布 |
 
 密钥保存在 `%USERPROFILE%\.doubao-local-api\keys.json`（可用 `DOUBAO_DATA_DIR` 覆盖），源码运行与打包 exe 共用同一份。
 
@@ -118,6 +123,12 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 | `DOUBAO_STREAM_IDLE_MS` | `0`（不限制） | 流式请求连续多久无输出判定卡死；`0` 表示不检测 |
 | `DOUBAO_REASONING_DEFAULT` | `0` | 设为 `1` 时所有请求默认开启思考通道（见「思考过程」） |
 | `DOUBAO_REASONING_FIELD` | `reasoning_content` | 思考内容的字段名，可改为 `reasoning` |
+| `DOUBAO_MAX_PROMPT_CHARS` | `262144` | 提示词字符上限。CLI 按 UTF-16 码元计数，超限会在本地 13ms 内返回 `message_too_long`，网关提前拦成 413 |
+| `DREAMINA_CANVAS_BIN` | 自动探测 | 即梦 CLI 路径。默认从 `%LOCALAPPDATA%\Doubao\User Data\Default\connector_runtime\artifacts` 和 `PATH` 里找 |
+| `DOUBAO_MEDIA_PROJECT` | 空 | 指定即梦画布 ID；为空时用 `canvas current` 返回的当前画布 |
+| `DOUBAO_IMAGE_MODEL` | `seedream_5.5` | 图片生成默认模型，可被请求体 `model` 覆盖 |
+| `DOUBAO_MEDIA_CREDIT_CEILING` | `30` | 单次生成的积分上限（`--credit-ceiling`）；报价超过它会在扣分前停止。设为 0 表示不设限 |
+| `DOUBAO_MEDIA_TIMEOUT_MS` | `180000` | 单次媒体生成的总超时，与对话超时策略分开，避免长任务卡死队列 |
 | `DOUBAO_CLI` | 自动 | 手动指定 CLI 命令路径 |
 | `DOUBAO_NODE` | 自动 | 打包成 exe 后，手动指定用来运行豆包 CLI 的 `node.exe` 路径 |
 
@@ -248,6 +259,85 @@ PROVIDERS[myProvider.id] = myProvider;
 1. **登录态各自独立**：每接一个 CLI 就多一套 `xxx login`，token 各自过期。统一的是入口，不是账号。
 2. **会话不通用**：豆包有 `--resume`，各家会话语义不同。当前策略是把整段 messages 压成一段文本重发（`messagesToPrompt`），最可移植但 token 消耗更高。
 3. **打包不含 CLI**：CLI 是外部依赖，exe 只是壳，目标机需要先装好对应 CLI 并登录。
+
+## 图片生成（走即梦 CLI）
+
+豆包 CLI 的 `image_gen` / `video_generation` / `text_to_audio_plus` 是 agent 内置工具，
+产物是 RichMediaCard 和短链，网关拿不到结构化结果。所以媒体能力单独走即梦官方 CLI
+（`dreamina-canvas`，随豆包桌面端下发到 `connector_runtime`）：它支持
+`--non-interactive --format json`，能把「提交 → 等待 → 下载」串成一条可编程链路。
+
+### `POST /v1/images/generations`
+
+```bash
+curl http://127.0.0.1:8787/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"一只橘猫坐在窗台上，暖光","size":"1024x1024","n":1}'
+```
+
+响应（OpenAI 兼容）：
+
+```json
+{
+  "created": 1765530000,
+  "data": [{ "url": "http://127.0.0.1:8787/media/img_xxx.png" }],
+  "model": "seedream_5.5",
+  "project_id": "…",
+  "files": [{ "name": "img_xxx.png", "mime": "image/png", "bytes": 1834210 }]
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `prompt` | 必填，原样传给即梦 |
+| `model` | 可覆盖 `DOUBAO_IMAGE_MODEL`（默认 `seedream_5.5`） |
+| `size` | 支持像素写法 `1024x1024` / `1792x1024`，也支持直接写比例 `1:1` / `16:9`。像素会按最接近的比例映射，并换算分辨率档位（≥1536 长边为 2K） |
+| `n` | 生成数量，受模型自身上限约束 |
+| `response_format` | `url`（默认）或 `b64_json` |
+| `dry_run` | 设为 `true` 时只返回拼好的命令，不连接服务端、不扣积分 |
+
+### `POST /v1/images/edits`
+
+```bash
+curl http://127.0.0.1:8787/v1/images/edits \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"改成水彩风格","image":"https://example.com/cat.png"}'
+```
+
+`image` 需要是**公网可访问**的 http(s) URL（CLI 用 `--ref uri:` 直接引用）。
+`data:` URI 和本地文件暂不支持——那需要先 `resource upload` 换资源 ID，后续版本再补。
+
+### 首次使用：授权与画布
+
+```bash
+# 1. 发起授权，拿到链接后在浏览器确认（授权态由即梦 CLI 自己持久化）
+curl -X POST http://127.0.0.1:8787/api/media/login
+
+# 2. 复检
+curl http://127.0.0.1:8787/api/media
+# → {"available":true,"authorized":true,"project_id":"…"}
+
+# 3. 账号下没有画布时创建一个并设为当前（只需要一次）
+curl -X POST http://127.0.0.1:8787/api/media/project
+
+# 4. 生成
+curl http://127.0.0.1:8787/v1/images/generations -H "Content-Type: application/json" \
+  -d '{"prompt":"赛博朋克风格的城市夜景"}'
+```
+
+### 错误与边界
+
+| 状况 | 返回 |
+|---|---|
+| 未授权 | 401 `media_unauthorized`，带 `login_url` 与 `login_method` |
+| 没有画布 | 409 `media_project_missing`，提示建画布的命令 |
+| 报价超过积分上限 | 402 `credit_approval_required`，不扣积分（调大 `DOUBAO_MEDIA_CREDIT_CEILING` 后重启） |
+| 生成超时 | 504 `media_timeout`，超时值由 `DOUBAO_MEDIA_TIMEOUT_MS` 控制 |
+| 找不到即梦 CLI | 503 `media_cli_missing`，可用 `DREAMINA_CANVAS_BIN` 指定 |
+| 产物文件 | `GET /media/<文件名>`，支持 Range（视频可拖动进度条）；`PUBLIC_MODE=1` 下不暴露 |
+
+媒体任务走独立的 `dreamina` 队列（串行），不占用对话的 `doubao` 队列；超时也单独计算，
+不会因为一张图跑太久把聊天接口拖住。
 
 ## 接口
 

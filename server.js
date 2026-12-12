@@ -66,8 +66,10 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const STARTED_AT = Date.now();
+// 请求体上限与 /api/info 共用同一个值，避免文档/展示与实际行为漂移。
+const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 
 // 服务运行开关。控制台的「停止服务」是软停止：进程保留、页面继续可用，
 // 只是 /v1/* 拒绝新请求——否则进程一退出，网页就再也发不出「启动」请求了。
@@ -565,6 +567,421 @@ function providerStatus() {
   });
 }
 
+// ---------- 媒体上游：即梦 dreamina-canvas ----------------------------------
+// 豆包 CLI 的图片/视频/音频生成都藏在 agent 内置工具里（image_gen /
+// video_generation / text_to_audio_plus），产物是 RichMediaCard + 短链，
+// 网关拿不到结构化结果。即梦官方 CLI 支持 --non-interactive --format json，
+// 能把「提交 → 等待 → 下载」串成一条可编程链路，所以媒体能力走它。
+const MEDIA_DIR = path.join(KEY_HOME, 'media');
+// 图片一般几十秒内出结果；视频要几分钟。默认给图片 3 分钟。
+const MEDIA_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_MEDIA_TIMEOUT_MS || '180000', 10);
+// 每次生成的积分上限（--credit-ceiling）。0 表示不设限，由 CLI 自己报价后再停。
+const MEDIA_CREDIT_CEILING = Number.parseInt(process.env.DOUBAO_MEDIA_CREDIT_CEILING || '30', 10);
+const MEDIA_IMAGE_MODEL = process.env.DOUBAO_IMAGE_MODEL || 'seedream_5.5';
+const MEDIA_PROJECT_ID = process.env.DOUBAO_MEDIA_PROJECT || '';
+
+function mediaError(message, status, type, details) {
+  return Object.assign(new Error(message), { status, type, details });
+}
+
+// 即梦 CLI 由豆包桌面端下发到 connector_runtime，路径会随宿主更新变化，
+// 所以按「环境变量 → 已知目录 → PATH」顺序探测，不写死单个路径。
+function mediaCliCandidates() {
+  const list = [];
+  if (process.env.DREAMINA_CANVAS_BIN) list.push(process.env.DREAMINA_CANVAS_BIN);
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const runtime = path.join(localAppData, 'Doubao', 'User Data', 'Default', 'connector_runtime', 'artifacts');
+  try {
+    for (const name of fs.readdirSync(runtime)) {
+      if (/^dreamina-canvas/i.test(name)) list.push(path.join(runtime, name));
+    }
+  } catch {
+    // 宿主没装桌面端时这个目录不存在，交给后面的 PATH 探测。
+  }
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of ['dreamina-canvas', 'dreamina-canvas.exe']) {
+      list.push(path.join(dir, name));
+    }
+  }
+  return list;
+}
+
+let mediaCliResolved = null;
+function findMediaCli() {
+  if (mediaCliResolved !== null) return mediaCliResolved;
+  mediaCliResolved = mediaCliCandidates().find((candidate) => {
+    try {
+      return fs.statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  }) || '';
+  return mediaCliResolved;
+}
+
+// CLI 统一输出 {"schemaVersion":"2","ok":true,"data":...} 或 {"ok":false,"error":...}。
+// stdout 可能混入提示行，所以从后往前找第一个能解析的 JSON 对象。
+function parseMediaJson(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    // 继续按行扫描
+  }
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (!lines[i].startsWith('{') && !lines[i].startsWith('[')) continue;
+    try {
+      return JSON.parse(lines[i]);
+    } catch {
+      // 这一行不是完整 JSON，继续往前找
+    }
+  }
+  return null;
+}
+
+function runMediaCli(args, options = {}) {
+  const bin = findMediaCli();
+  if (!bin) {
+    return Promise.reject(mediaError(
+      '未找到即梦 CLI（dreamina-canvas）。它随豆包桌面端下发，也可以用 DREAMINA_CANVAS_BIN 指定路径。',
+      503,
+      'media_cli_missing',
+    ));
+  }
+  const timeoutMs = options.timeoutMs === undefined ? MEDIA_TIMEOUT_MS : options.timeoutMs;
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const child = spawn(bin, args, { windowsHide: true, env: process.env });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let timer = null;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill('SIGKILL'); } catch { /* 进程可能已退出 */ }
+      }, timeoutMs);
+    }
+    const finish = (code) => {
+      if (timer) clearTimeout(timer);
+      const json = parseMediaJson(stdout) || parseMediaJson(stderr);
+      resolve({
+        ok: code === 0 && Boolean(json && json.ok !== false),
+        code,
+        json,
+        data: json && json.ok !== false ? json.data : undefined,
+        error: json && json.error ? json.error : null,
+        stdout,
+        stderr,
+        timedOut,
+        elapsedMs: Date.now() - startedAt,
+        bin,
+      });
+    };
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => {
+      if (timer) clearTimeout(timer);
+      resolve({ ok: false, code: -1, json: null, error: { message: error.message }, stdout, stderr, timedOut, elapsedMs: Date.now() - startedAt, bin });
+    });
+    child.on('close', (code) => finish(code));
+  });
+}
+
+async function mediaCliVersion() {
+  const result = await runMediaCli(['--version', '--format', 'json'], { timeoutMs: 15000 });
+  if (result.json && result.json.ok) return result.json.data || {};
+  // 某些版本 --version 只输出纯文本。
+  const raw = (result.stdout || '').trim();
+  return raw ? { version: raw.split(/\s+/).pop() } : {};
+}
+
+async function mediaAuthState() {
+  // auth account 同时给出账号、会员状态与权益，比 auth status 信息更全。
+  const result = await runMediaCli(['auth', 'account', '--format', 'json'], { timeoutMs: 20000 });
+  if (result.json && result.json.ok) return { authorized: true, account: result.json.data || {} };
+  const message = (result.error && result.error.message) || result.stderr.trim() || '未授权';
+  return { authorized: false, error: message, code: result.error && result.error.code };
+}
+
+// 画布是生成结果的容器，必须有 projectId；未指定时用「当前画布」。
+async function resolveMediaProjectId() {
+  if (MEDIA_PROJECT_ID) return MEDIA_PROJECT_ID;
+  const result = await runMediaCli(['canvas', 'current', '--format', 'json'], { timeoutMs: 20000 });
+  const data = result.data || {};
+  const project = data.project || data.canvas || data.current || data;
+  const id = project && (project.projectId || project.id || project.project_id);
+  if (!result.ok || !id) {
+    throw mediaError(
+      '还没有可用的即梦画布。请先在终端执行 `dreamina-canvas canvas create "本地API" --use`，或用 DOUBAO_MEDIA_PROJECT 指定画布 ID。',
+      409,
+      'media_project_missing',
+      { cli_error: (result.error && result.error.message) || result.stderr.trim() || null },
+    );
+  }
+  return id;
+}
+
+// 提交结果里 nodeId / resourceId 嵌在不同层级，递归收集比死记字段名稳。
+function collectIds(value, keyPattern, out = []) {
+  if (!value || typeof value !== 'object') return out;
+  if (Array.isArray(value)) {
+    for (const item of value) collectIds(item, keyPattern, out);
+    return out;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    if (keyPattern.test(key) && typeof item === 'string' && item && !out.includes(item)) out.push(item);
+    else if (keyPattern.test(key) && Array.isArray(item)) {
+      for (const entry of item) {
+        if (typeof entry === 'string' && entry && !out.includes(entry)) out.push(entry);
+      }
+    } else if (item && typeof item === 'object') collectIds(item, keyPattern, out);
+  }
+  return out;
+}
+
+// 下载后按文件头判类型：CLI 的 resource get 不下发 URL，扩展名只能自己认。
+function sniffMediaExtension(file) {
+  let head;
+  try {
+    const fd = fs.openSync(file, 'r');
+    head = Buffer.alloc(16);
+    fs.readSync(fd, head, 0, 16, 0);
+    fs.closeSync(fd);
+  } catch {
+    return { ext: '.bin', mime: 'application/octet-stream' };
+  }
+  if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) return { ext: '.png', mime: 'image/png' };
+  if (head[0] === 0xff && head[1] === 0xd8) return { ext: '.jpg', mime: 'image/jpeg' };
+  if (head.slice(0, 4).toString('ascii') === 'RIFF' && head.slice(8, 12).toString('ascii') === 'WEBP') return { ext: '.webp', mime: 'image/webp' };
+  if (head.slice(4, 8).toString('ascii') === 'ftyp') return { ext: '.mp4', mime: 'video/mp4' };
+  if (head.slice(0, 3).toString('ascii') === 'ID3' || (head[0] === 0xff && (head[1] & 0xe0) === 0xe0)) return { ext: '.mp3', mime: 'audio/mpeg' };
+  return { ext: '.bin', mime: 'application/octet-stream' };
+}
+
+async function downloadMediaResource(resourceId, projectId, stem) {
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  const temp = path.join(MEDIA_DIR, `${stem}.download`);
+  const result = await runMediaCli([
+    'resource', 'download', resourceId,
+    '--project-id', projectId,
+    '--output', temp,
+    '--non-interactive', '--yes', '--format', 'json',
+  ], { timeoutMs: Math.min(MEDIA_TIMEOUT_MS, 120000) });
+  if (!result.ok || !fs.existsSync(temp)) {
+    throw mediaError('产物下载失败', 502, 'media_download_failed', {
+      resource_id: resourceId,
+      cli_error: (result.error && result.error.message) || result.stderr.trim() || null,
+    });
+  }
+  const { ext, mime } = sniffMediaExtension(temp);
+  const finalName = `${stem}${ext}`;
+  const finalPath = path.join(MEDIA_DIR, finalName);
+  fs.renameSync(temp, finalPath);
+  return { name: finalName, path: finalPath, mime, bytes: fs.statSync(finalPath).size };
+}
+
+// OpenAI 的 size 是 "1024x1024" 这种像素写法，即梦要的是比例 + 分辨率档位。
+const MEDIA_RATIOS = [[1, 1], [16, 9], [9, 16], [4, 3], [3, 4], [2, 3], [3, 2], [21, 9]];
+function sizeToRatio(size) {
+  const raw = String(size || '').trim();
+  if (!raw) return '';
+  if (/^\d+:\d+$/.test(raw)) return raw;
+  const match = raw.match(/^(\d+)\s*[x×*]\s*(\d+)$/i);
+  if (!match) return '';
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!width || !height) return '';
+  const target = width / height;
+  let best = MEDIA_RATIOS[0];
+  let bestDiff = Infinity;
+  for (const [w, h] of MEDIA_RATIOS) {
+    const diff = Math.abs(w / h - target);
+    if (diff < bestDiff) { bestDiff = diff; best = [w, h]; }
+  }
+  return `${best[0]}:${best[1]}`;
+}
+
+function sizeToResolution(size, fallback) {
+  const match = String(size || '').match(/^(\d+)\s*[x×*]\s*(\d+)$/i);
+  if (!match) return fallback;
+  const longest = Math.max(Number(match[1]), Number(match[2]));
+  if (!longest) return fallback;
+  if (longest >= 2048) return '4K';
+  if (longest >= 1536) return '2K';
+  return '1K';
+}
+
+// 提交结果里拿到 nodeId 后，用 node show 找出它产出的 resourceId。
+async function nodeResourceIds(nodeId, projectId) {
+  const result = await runMediaCli([
+    'node', 'show', '--node-id', nodeId, '--project-id', projectId, '--format', 'json',
+  ], { timeoutMs: 30000 });
+  if (!result.ok) return [];
+  return collectIds(result.data, /^resourceIds?$/i);
+}
+
+function mediaPublicUrl(name) {
+  const displayHost = HOST === '0.0.0.0' ? (localLanIp() || '127.0.0.1') : HOST;
+  return `http://${displayHost}:${PORT}/media/${name}`;
+}
+
+async function generateImageWithDreamina(options) {
+  const {
+    prompt, model, size, count, responseFormat, reference,
+  } = options;
+  if (!prompt || typeof prompt !== 'string') {
+    throw mediaError('prompt 不能为空', 400, 'invalid_request_error');
+  }
+  // dry_run：只拼命令、不连服务端、不扣积分，用来核对参数与授权前自检。
+  if (!options.dryRun) {
+    const auth = await mediaAuthState();
+    if (!auth.authorized) {
+      throw mediaError(
+        '即梦账号未授权。先 POST 到 login_url 拿到授权链接，在浏览器确认一次即可使用。',
+        401,
+        'media_unauthorized',
+        {
+          cli_error: auth.error || null,
+          login_url: `http://127.0.0.1:${PORT}/api/media/login`,
+          login_method: 'POST',
+        },
+      );
+    }
+  }
+  const projectId = options.dryRun
+    ? (MEDIA_PROJECT_ID || '<project-id>')
+    : await resolveMediaProjectId();
+  const args = [
+    'node', 'create', 'image',
+    '--project-id', projectId,
+    '--mode', reference ? 'i2i' : 't2i',
+    '--model', model || MEDIA_IMAGE_MODEL,
+    '--prompt', prompt,
+    '--count', String(count || 1),
+    '--title', (prompt.length > 200 ? `${prompt.slice(0, 197)}...` : prompt),
+    '--run', '--wait',
+    '--timeout', `${Math.max(30, Math.round((MEDIA_TIMEOUT_MS - 15000) / 1000))}s`,
+    '--non-interactive', '--yes', '--format', 'json',
+  ];
+  const ratio = sizeToRatio(size);
+  if (ratio) args.push('--ratio', ratio);
+  const resolution = sizeToResolution(size, '');
+  if (resolution) args.push('--resolution', resolution);
+  if (MEDIA_CREDIT_CEILING > 0) args.push('--credit-ceiling', String(MEDIA_CREDIT_CEILING));
+  if (reference) args.push('--ref', `uri:${reference}`);
+  if (options.dryRun) {
+    return {
+      dry_run: true,
+      command: [findMediaCli() || 'dreamina-canvas', ...args],
+      note: '这条命令不会被真正执行，也不会消耗积分。去掉 dry_run 即可实际生成。',
+    };
+  }
+
+  const result = await enqueueFor('dreamina', () => runMediaCli(args), 'image');
+  if (result.timedOut) {
+    throw mediaError(`即梦生成超时（${Math.round(MEDIA_TIMEOUT_MS / 1000)} 秒）`, 504, 'media_timeout');
+  }
+  // 退出码 10 = 已经报价但没被批准，没扣积分。
+  if (result.code === 10) {
+    throw mediaError('本次生成需要先批准积分。请在 DOUBAO_MEDIA_CREDIT_CEILING 里给出上限后重启服务。', 402, 'credit_approval_required', {
+      cli_output: (result.stdout || result.stderr || '').slice(-800),
+    });
+  }
+  if (!result.ok) {
+    throw mediaError('即梦生成失败', 502, 'media_generate_failed', {
+      exit_code: result.code,
+      cli_error: (result.error && result.error.message) || null,
+      cli_output: (result.stdout || result.stderr || '').slice(-800),
+    });
+  }
+
+  const nodeIds = collectIds(result.data, /^nodeId$/i);
+  const resourceIds = collectIds(result.data, /^resourceIds?$/i);
+  const collected = resourceIds.slice();
+  for (const nodeId of nodeIds) {
+    for (const id of await nodeResourceIds(nodeId, projectId)) {
+      if (!collected.includes(id)) collected.push(id);
+    }
+  }
+  if (!collected.length) {
+    throw mediaError('即梦返回成功但没有找到产物资源 ID', 502, 'media_resource_missing', {
+      submitted: { node_ids: nodeIds },
+    });
+  }
+
+  const stamp = Date.now().toString(36);
+  const files = [];
+  for (const [index, resourceId] of collected.slice(0, count || 1).entries()) {
+    files.push(await downloadMediaResource(resourceId, projectId, `img_${stamp}_${index}`));
+  }
+  const data = files.map((file) => (responseFormat === 'b64_json'
+    ? { b64_json: fs.readFileSync(file.path).toString('base64') }
+    : { url: mediaPublicUrl(file.name) }));
+  return {
+    created: Math.floor(Date.now() / 1000),
+    data,
+    model: model || MEDIA_IMAGE_MODEL,
+    project_id: projectId,
+    files: files.map((file) => ({ name: file.name, mime: file.mime, bytes: file.bytes })),
+  };
+}
+
+const MEDIA_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.bin': 'application/octet-stream',
+};
+
+// 视频要能拖动进度条，就得支持 Range；否则浏览器只能从头播。
+function serveMediaFile(req, res, file) {
+  const ext = path.extname(file).toLowerCase();
+  const mime = MEDIA_MIME[ext] || 'application/octet-stream';
+  let size;
+  try {
+    size = fs.statSync(file).size;
+  } catch {
+    return sendJson(res, 404, { error: { message: '文件不存在', type: 'not_found' } });
+  }
+  const headers = {
+    'Content-Type': mime,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'public, max-age=3600',
+  };
+  const range = req.headers.range;
+  if (range) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (match) {
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+      if (start <= end && start < size) {
+        res.writeHead(206, {
+          ...headers,
+          'Content-Range': `bytes ${start}-${end}/${size}`,
+          'Content-Length': end - start + 1,
+        });
+        return fs.createReadStream(file, { start, end }).pipe(res);
+      }
+      res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+      return res.end();
+    }
+  }
+  res.writeHead(200, { ...headers, 'Content-Length': size });
+  return fs.createReadStream(file).pipe(res);
+}
+
 function jsonLine(line) {
   const cleaned = line.trim().replace(/^\[cli-chat\]\s*/, '');
   if (!cleaned.startsWith('{')) return null;
@@ -664,16 +1081,27 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let tooLarge = false;
     req.on('data', (chunk) => {
+      if (tooLarge) return;
       size += chunk.length;
-      if (size > 2 * 1024 * 1024) {
-        reject(Object.assign(new Error('请求体过大（上限 2 MiB）'), { status: 413 }));
-        req.destroy();
+      if (size > MAX_REQUEST_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        // 不能 req.destroy()：那会把 socket 一起掐掉，413 响应根本发不出去，
+        // 客户端只能看到 ECONNRESET（手机端传大文件时尤其容易踩到）。
+        // 保持连接、排空剩余分片，让外层的 sendError 有机会写出 JSON 错误体。
+        req.resume();
+        reject(Object.assign(new Error('请求体过大（上限 2 MiB）'), {
+          status: 413,
+          type: 'request_too_large',
+        }));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (tooLarge) return;
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) return resolve({});
       try {
@@ -683,6 +1111,51 @@ function readBody(req) {
       }
     });
     req.on('error', reject);
+  });
+}
+
+// CLI 对 prompt 的硬性上限：262144 = 256 * 1024，按 JS 字符串长度
+// （UTF-16 码元）计，与字节无关。实测：中文 262000 字符（768KB）通过，
+// 而 ASCII 300000 字符（293KB）被拒，所以不是字节限制。
+// 超过时 CLI 会在本地 13ms 内返回 code=message_too_long、退出码 1/2。
+const MAX_PROMPT_CHARS = Number.parseInt(process.env.DOUBAO_MAX_PROMPT_CHARS || '262144', 10);
+// 留给网关包装（role 标签、推理约定）的余量提示，不作为拒绝依据。
+function analyzePrompt(messages, reasoning) {
+  const base = messagesToPrompt(messages);
+  const withReasoning = reasoning ? withReasoningPrompt(base) : base;
+  const parts = Array.isArray(messages)
+    ? messages.map((m, index) => {
+        const c = m && typeof m.content === 'string' ? m.content
+          : Array.isArray(m && m.content)
+            ? m.content.filter((p) => p && (p.type === 'text' || typeof p.text === 'string')).map((p) => p.text || '').join('\n')
+            : String((m && m.content) ?? '');
+        return { index, role: (m && m.role) || 'user', chars: c.length };
+      })
+    : [{ index: 0, role: 'user', chars: base.length }];
+  const chars = withReasoning.length;
+  const largest = parts.reduce((a, b) => (b.chars > a.chars ? b : a), { index: -1, role: 'user', chars: 0 });
+  return {
+    max_prompt_chars: MAX_PROMPT_CHARS,
+    prompt_chars: chars,
+    base_prompt_chars: base.length,
+    reasoning_overhead_chars: chars - base.length,
+    over_by: Math.max(0, chars - MAX_PROMPT_CHARS),
+    within_limit: chars <= MAX_PROMPT_CHARS,
+    usage_percent: Math.round((chars / MAX_PROMPT_CHARS) * 1000) / 10,
+    message_count: parts.length,
+    largest_message: largest,
+    messages: parts.map((p) => ({ ...p, percent: Math.round((p.chars / Math.max(1, chars)) * 1000) / 10 })),
+  };
+}
+
+function promptTooLongError(info) {
+  const hint = `请拆分文件/分段发送，或删除重复上下文。当前 ${info.message_count} 条消息里第 ${info.largest_message.index + 1} 条（${info.largest_message.role}）占 ${info.largest_message.chars} 字符。`;
+  return Object.assign(new Error(
+    `提示词超出 CLI 上限：${info.prompt_chars} / ${info.max_prompt_chars} 字符（超出 ${info.over_by} 字符）。${hint}`
+  ), {
+    status: 413,
+    type: 'prompt_too_long',
+    details: info,
   });
 }
 
@@ -963,7 +1436,20 @@ function sendJson(res, status, body) {
 function sendError(res, error) {
   const status = error.status && error.status >= 400 && error.status < 600 ? error.status : 500;
   sendJson(res, status, {
-    error: { message: error.message || '内部错误', type: 'doubao_local_api_error' },
+    error: {
+      message: error.message || '内部错误',
+      type: error.type || 'doubao_local_api_error',
+      ...(error.details
+        ? {
+          code: error.type,
+          ...error.details,
+          // 只有提示词超限才给预检入口，别的错误挂这条建议会误导人。
+          ...(error.type === 'prompt_too_long'
+            ? { hint: '用 POST /api/check-payload 可在不调用模型的情况下预检任意请求体' }
+            : {}),
+        }
+        : {}),
+    },
   });
 }
 
@@ -987,6 +1473,10 @@ async function handleCompletion(req, res, body) {
   const cwd = validateCwd(PUBLIC_MODE ? DEFAULT_CWD : (body.doubao_cwd || req.headers['x-doubao-cwd']));
   // 开启思考通道时，提示词末尾追加一段格式约定，网关再把 <analysis> 拆出来。
   const reasoning = reasoningEnabledFor(req, body);
+  // 在把 prompt 交给 CLI 之前先做长度预检：CLI 只会回一句
+  // message_too_long，调用方根本不知道是文件太大、还是哪条消息撑爆的。
+  const promptInfo = analyzePrompt(body.messages, reasoning);
+  if (!promptInfo.within_limit) throw promptTooLongError(promptInfo);
   const basePrompt = messagesToPrompt(body.messages);
   const prompt = reasoning ? withReasoningPrompt(basePrompt) : basePrompt;
   // model 可写成 "provider/model" 指定上游；不带前缀走默认 provider。
@@ -1373,6 +1863,19 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(html);
     }
+    // 媒体产物：图片/视频生成后落在 MEDIA_DIR，按文件名对外提供。
+    // PUBLIC_MODE 下不暴露任何用户产物；basename 防目录穿越。
+    if (url.pathname.startsWith('/media/') && req.method === 'GET') {
+      if (PUBLIC_MODE) {
+        return sendJson(res, 404, { error: { message: '未找到接口', type: 'not_found' } });
+      }
+      const name = path.basename(decodeURIComponent(url.pathname.slice(7)));
+      const file = path.join(MEDIA_DIR, name);
+      if (!name || !file.startsWith(MEDIA_DIR) || !fs.existsSync(file)) {
+        return sendJson(res, 404, { error: { message: '文件不存在', type: 'not_found' } });
+      }
+      return serveMediaFile(req, res, file);
+    }
     if (url.pathname === '/api/info' && req.method === 'GET') {
       const displayHost = HOST === '0.0.0.0' ? '127.0.0.1' : HOST;
       return sendJson(res, 200, {
@@ -1399,12 +1902,127 @@ const server = http.createServer(async (req, res) => {
         permission_mode: PERMISSION_MODE,
         reasoning_default: REASONING_DEFAULT,
         reasoning_field: REASONING_FIELD,
+        max_prompt_chars: MAX_PROMPT_CHARS,
+        max_request_bytes: MAX_REQUEST_BYTES,
+        check_payload_url: `http://${displayHost}:${PORT}/api/check-payload`,
         version: VERSION,
         packaged: IS_SEA,
         state: serviceRunning ? 'running' : 'paused',
         pid: process.pid,
         started_at: new Date(STARTED_AT).toISOString(),
         uptime_ms: Date.now() - STARTED_AT,
+      });
+    }
+
+    // 发送前自查：把 /v1/chat/completions 的请求体原样 POST 到这里，
+    // 不调用模型、不占 CLI 队列，直接返回是否超限以及每条消息的长度占比。
+    if (url.pathname === '/api/check-payload' && req.method === 'POST') {
+      const body = await readBody(req);
+      const reasoning = reasoningEnabledFor(req, body);
+      const info = analyzePrompt(body.messages, reasoning);
+      return sendJson(res, 200, {
+        ...info,
+        reasoning,
+        would_fail: !info.within_limit,
+        predicted_status: info.within_limit ? 200 : 413,
+        note: info.within_limit
+          ? '长度在 CLI 上限内，可以发送'
+          : `将超出 ${info.over_by} 字符，建议先拆分再发送`,
+      });
+    }
+
+    // 媒体上游状态：前端「媒体」页和排障都靠这一个接口。
+    if (url.pathname === '/api/media' && req.method === 'GET') {
+      const bin = findMediaCli();
+      const payload = {
+        available: Boolean(bin),
+        bin: bin || null,
+        media_dir: MEDIA_DIR,
+        url_base: `http://${HOST === '0.0.0.0' ? (localLanIp() || '127.0.0.1') : HOST}:${PORT}/media`,
+        image_model: MEDIA_IMAGE_MODEL,
+        credit_ceiling: MEDIA_CREDIT_CEILING,
+        timeout_ms: MEDIA_TIMEOUT_MS,
+        routes: {
+          generations: '/v1/images/generations',
+          edits: '/v1/images/edits',
+          login: '/api/media/login',
+        },
+      };
+      if (bin) {
+        try {
+          payload.version = (await mediaCliVersion()).version || null;
+        } catch { payload.version = null; }
+        const auth = await mediaAuthState();
+        payload.authorized = auth.authorized;
+        payload.account = auth.authorized ? auth.account : null;
+        payload.auth_error = auth.authorized ? null : auth.error;
+        if (auth.authorized) {
+          try {
+            payload.project_id = await resolveMediaProjectId();
+          } catch (error) {
+            payload.project_id = null;
+            payload.project_error = error.message;
+          }
+        }
+      }
+      return sendJson(res, 200, payload);
+    }
+
+    // 发起即梦授权：CLI 会返回一个设备码和授权链接，用户在浏览器确认后
+    // 网关这边用 /api/media 复检。授权态由 CLI 自己持久化，不需要我们存 token。
+    if (url.pathname === '/api/media/login' && req.method === 'POST') {
+      if (!findMediaCli()) {
+        return sendJson(res, 503, {
+          error: { message: '未找到即梦 CLI（dreamina-canvas）', type: 'media_cli_missing' },
+        });
+      }
+      const result = await runMediaCli(['auth', 'login', '--no-browser', '--non-interactive', '--format', 'json'], { timeoutMs: 45000 });
+      const data = result.data || {};
+      const challenges = collectIds(data, /^(url|webUrl|loginUrl|deviceCode|userCode)$/i);
+      const url = challenges.find((item) => /^https?:\/\//.test(item)) || null;
+      if (!result.ok && !url) {
+        return sendJson(res, 502, {
+          error: {
+            message: '发起即梦授权失败',
+            type: 'media_login_failed',
+            cli_error: (result.error && result.error.message) || result.stderr.trim() || null,
+          },
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        url,
+        challenge: data.challenge || data,
+        note: '在浏览器完成授权后，用 GET /api/media 复检 authorized 字段。',
+      });
+    }
+
+    // 首次使用时账号下可能一个画布都没有，这里按需建一个并设为当前画布。
+    if (url.pathname === '/api/media/project' && req.method === 'POST') {
+      const auth = await mediaAuthState();
+      if (!auth.authorized) {
+        return sendJson(res, 401, {
+          error: { message: '即梦账号未授权，请先完成授权', type: 'media_unauthorized' },
+        });
+      }
+      const name = `本地API-${new Date().toISOString().slice(0, 10)}`;
+      const result = await runMediaCli([
+        'canvas', 'create', name, '--use', '--non-interactive', '--yes', '--format', 'json',
+      ], { timeoutMs: 30000 });
+      if (!result.ok) {
+        return sendJson(res, 502, {
+          error: {
+            message: '创建即梦画布失败',
+            type: 'media_project_create_failed',
+            cli_error: (result.error && result.error.message) || result.stderr.trim() || null,
+          },
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        name,
+        project_id: collectIds(result.data, /^projectId$/i)[0] || null,
+        data: result.data,
       });
     }
 
@@ -1621,6 +2239,75 @@ const server = http.createServer(async (req, res) => {
       }
       return;
     }
+    // OpenAI 兼容的图片生成。底层走即梦 CLI，产物下载到本地后按 /media/ 提供。
+    if (url.pathname === '/v1/images/generations' && req.method === 'POST') {
+      const body = await readBody(req);
+      const startedAt = Date.now();
+      stats.requests += 1;
+      try {
+        const result = await generateImageWithDreamina({
+          prompt: body.prompt,
+          model: body.model,
+          size: body.size,
+          count: Number(body.n) > 0 ? Number(body.n) : 1,
+          responseFormat: body.response_format === 'b64_json' ? 'b64_json' : 'url',
+          reference: null,
+          dryRun: body.dry_run === true || body.dryRun === true,
+        });
+        recordRequest({
+          ts: startedAt, kind: 'image', label: String(body.prompt || '').slice(0, 80),
+          model: result.model, status: 200, ms: Date.now() - startedAt,
+        });
+        return sendJson(res, 200, result);
+      } catch (error) {
+        stats.errors += 1;
+        recordRequest({
+          ts: startedAt, kind: 'image', label: String(body.prompt || '').slice(0, 80),
+          status: error.status || 500, ms: Date.now() - startedAt, error: error.message,
+        });
+        throw error;
+      }
+    }
+
+    // 图生图：image 支持公网 URL（CLI 用 --ref uri: 直接引用）。
+    // data:image/... 需要先上传成资源，当前版本明确提示，不做半成品支持。
+    if (url.pathname === '/v1/images/edits' && req.method === 'POST') {
+      const body = await readBody(req);
+      const startedAt = Date.now();
+      stats.requests += 1;
+      const rawImage = Array.isArray(body.image) ? body.image[0] : body.image;
+      try {
+        if (typeof rawImage !== 'string' || !/^https?:\/\//i.test(rawImage)) {
+          throw mediaError(
+            'image 需要是公网可访问的 http(s) URL；data URI 与本地文件暂不支持。',
+            400,
+            'invalid_request_error',
+          );
+        }
+        const result = await generateImageWithDreamina({
+          prompt: body.prompt,
+          model: body.model,
+          size: body.size,
+          count: Number(body.n) > 0 ? Number(body.n) : 1,
+          responseFormat: body.response_format === 'b64_json' ? 'b64_json' : 'url',
+          reference: rawImage,
+          dryRun: body.dry_run === true || body.dryRun === true,
+        });
+        recordRequest({
+          ts: startedAt, kind: 'image-edit', label: String(body.prompt || '').slice(0, 80),
+          model: result.model, status: 200, ms: Date.now() - startedAt,
+        });
+        return sendJson(res, 200, result);
+      } catch (error) {
+        stats.errors += 1;
+        recordRequest({
+          ts: startedAt, kind: 'image-edit', label: String(body.prompt || '').slice(0, 80),
+          status: error.status || 500, ms: Date.now() - startedAt, error: error.message,
+        });
+        throw error;
+      }
+    }
+
     if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
       const body = await readBody(req);
       const startedAt = Date.now();
