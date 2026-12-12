@@ -671,7 +671,7 @@
             <div class="models" id="modelGrid"><div class="empty">加载中…</div></div>
           </div>
         </section>
-        <div class="hint">模型列表来自 <code>doubao model list</code>，结果缓存 60 秒；「重新拉取」会立即向 CLI 请求最新列表。</div>
+        <div class="hint">对话模型来自 <code>doubao model list</code>（缓存 60 秒）；末尾的 <code>doubao-image</code> / <code>doubao-video</code> / <code>doubao-tts</code> / <code>doubao-music</code> 是网关注册的<b>媒体模型</b>，只声明能力、对应各自的媒体端点，不能用来跑对话。</div>
       </section>
 
       <!-- ============ 媒体 ============ -->
@@ -739,7 +739,7 @@
             <div id="avJob"></div>
           </div>
         </section>
-        <div class="hint">豆包 CLI 的图片/视频/音频生成是 agent 内置工具（产物是卡片和短链），网关拿不到结构化结果，所以媒体能力单独走即梦官方 CLI。视频要几分钟，务必先「自检」再提交。</div>
+        <div class="hint">图片 / 视频 / 音频默认全部走豆包 CLI 内置的 image_gen · video_generation · text_to_audio_plus，网关会把产物短链下载并转存到本地。即梦通道只在显式传 provider:"dreamina" 时才启用。视频要两三分钟，务必先「自检」再提交。</div>
       </section>
 
       <!-- ============ 上游 ============ -->
@@ -1137,7 +1137,7 @@
   function renderStats() {
     const stats = state.stats || {};
     $('statModels').textContent = state.models.length ? String(state.models.length) : '—';
-    $('statModelsSub').textContent = state.models.length ? 'CLI 返回的模型数' : '尚未拉取';
+    $('statModelsSub').textContent = state.models.length ? '对话模型 + 媒体模型' : '尚未拉取';
     const enabled = state.keys.filter((k) => k.enabled).length;
     $('statKeys').textContent = state.keySource === 'env' ? '1' : String(state.keys.length);
     $('statKeysSub').textContent = state.keySource === 'env'
@@ -1293,13 +1293,19 @@
     grid.innerHTML = list.map((m) => {
       const efforts = Array.isArray(m.efforts) ? m.efforts : [];
       const chips = efforts.slice(0, 4).map((e) => '<span class="tag">' + escapeHtml(String(e)) + '</span>').join('');
+      // 媒体模型是网关注册的能力入口，不能拿去跑对话，按钮换成「端点」提示。
+      const media = Boolean(m.capability);
+      const foot = media
+        ? '<span class="tag ok">' + escapeHtml(String(m.modality || 'media')) + '</span>' +
+          '<span class="muted" style="font-size:11px">' + escapeHtml(String(m.endpoint || '')) + '</span>'
+        : '<span class="muted" style="font-size:11px">' + (efforts.length ? efforts.length + ' 档强度' : '') + '</span>' +
+          '<button class="btn sm" data-use-model="' + escapeHtml(m.id) + '">用于测试</button>';
       return '<div class="model">' +
         '<div class="m-top"><span class="m-name">' + escapeHtml(m.name || m.id) + '</span>' +
         (m.is_default ? '<span class="tag ok">默认</span>' : '') + '</div>' +
         '<div class="m-id">' + escapeHtml(m.id) + '</div>' +
         (chips ? '<div class="chips">' + chips + '</div>' : '') +
-        '<div class="m-foot"><span class="muted" style="font-size:11px">' + (efforts.length ? efforts.length + ' 档强度' : '') + '</span>' +
-        '<button class="btn sm" data-use-model="' + escapeHtml(m.id) + '">用于测试</button></div>' +
+        '<div class="m-foot">' + foot + '</div>' +
         '</div>';
     }).join('');
   }
@@ -1307,11 +1313,14 @@
   function renderChatModels() {
     const select = $('chatModel');
     const current = select.value;
-    select.innerHTML = '<option value="">自动（CLI 默认）</option>' + state.models.map((m) => {
+    // 媒体模型（doubao-image / doubao-video / doubao-tts / doubao-music）不是对话模型，
+    // 选中会被后端 400 拒掉，所以这里只列真正的对话模型。
+    const chatModels = state.models.filter((m) => !m.capability);
+    select.innerHTML = '<option value="">自动（CLI 默认）</option>' + chatModels.map((m) => {
       const label = m.name ? m.name + ' · ' + m.id : m.id;
       return '<option value="' + escapeHtml(m.id) + '">' + escapeHtml(label) + '</option>';
     }).join('');
-    if (current && state.models.some((m) => m.id === current)) select.value = current;
+    if (current && chatModels.some((m) => m.id === current)) select.value = current;
   }
 
   // ---------------- 密钥 ----------------

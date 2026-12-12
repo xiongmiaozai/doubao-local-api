@@ -67,7 +67,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 const STARTED_AT = Date.now();
 // 请求体上限与 /api/info 共用同一个值，避免文档/展示与实际行为漂移。
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
@@ -600,6 +600,87 @@ const MEDIA_MUSIC_MODEL = process.env.DOUBAO_MUSIC_MODEL || '';
 // TTS 一般十几秒内完成，实际同步返回音频字节。
 const MEDIA_AUDIO_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_AUDIO_TIMEOUT_MS || '180000', 10);
 
+// ---------- 媒体能力对外暴露成「模型」 ----------
+// 背景：CLI 的 `model list` 只列对话模型（agent 大脑）；图片 / 视频 / 音频的底层
+// 模型藏在 agent 内置工具（image_gen / video_generation / text_to_audio_plus）里，
+// 既不接受 --model 也无法枚举。所以网关自己维护一层媒体模型 ID：
+//   1) 出现在 /v1/models 里，客户端能像选模型一样选到；
+//   2) 各媒体端点按 model 反查能力，把别名归一；
+//   3) 这些 ID **绝不透传给 CLI 的 --model**（传了会被当成未知对话模型而报错）。
+// `model` 在这里的语义是「声明要哪种能力」，底层具体用哪个图像模型由 CLI 工具决定。
+const MEDIA_MODEL_IDS = {
+  image: process.env.DOUBAO_IMAGE_MODEL_ID || 'doubao-image',
+  imageEdit: process.env.DOUBAO_IMAGE_EDIT_MODEL_ID || 'doubao-image-edit',
+  video: process.env.DOUBAO_VIDEO_MODEL_ID || 'doubao-video',
+  tts: process.env.DOUBAO_TTS_MODEL_ID || 'doubao-tts',
+  music: process.env.DOUBAO_MUSIC_MODEL_ID || 'doubao-music',
+};
+const MEDIA_MODEL_META = {
+  image: { capability: 'image.generation', label: '豆包图像生成' },
+  imageEdit: { capability: 'image.edit', label: '豆包图像编辑' },
+  video: { capability: 'video.generation', label: '豆包视频生成' },
+  tts: { capability: 'audio.speech', label: '豆包语音合成' },
+  music: { capability: 'audio.music', label: '豆包音乐生成' },
+};
+// 别名表：既认网关起的名字，也认底层真实模型名和常见写法。
+// 即梦的真实模型名（如 seedream_5.5）不在这里，走前缀匹配。
+const MEDIA_MODEL_ALIASES = {
+  'doubao-image': 'image',
+  'doubao-image-gen': 'image',
+  'doubao-image_gen': 'image',
+  'doubao-seedream': 'image',
+  'doubao-image-edit': 'imageEdit',
+  'doubao-video': 'video',
+  'doubao-video-gen': 'video',
+  'doubao-tts': 'tts',
+  'doubao-speech': 'tts',
+  'doubao-music': 'music',
+};
+
+function mediaModelKind(raw) {
+  const id = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!id) return null;
+  if (MEDIA_MODEL_ALIASES[id]) return MEDIA_MODEL_ALIASES[id];
+  // 允许 "doubao/doubao-image" 这类带上游前缀的写法。
+  const slash = id.lastIndexOf('/');
+  if (slash >= 0) {
+    const tail = id.slice(slash + 1);
+    if (MEDIA_MODEL_ALIASES[tail]) return MEDIA_MODEL_ALIASES[tail];
+    if (/^seedream[\w.-]*$/.test(tail)) return 'image';
+  }
+  // seedream_5.5 / seedream-4.0 这类即梦底层模型名，语义上仍是「生成图片」。
+  if (/^seedream[\w.-]*$/.test(id)) return 'image';
+  return null;
+}
+
+function mediaModelEntries() {
+  return Object.entries(MEDIA_MODEL_IDS).map(([kind, id]) => ({
+    id,
+    object: 'model',
+    created: 0,
+    owned_by: 'doubao',
+    name: MEDIA_MODEL_META[kind].label,
+    capability: MEDIA_MODEL_META[kind].capability,
+    // 显式告诉客户端：这不是对话模型，别塞给 chat/completions。
+    modality: kind === 'video' ? 'video' : (kind === 'tts' || kind === 'music' ? 'audio' : 'image'),
+    endpoint: kind === 'video' ? '/v1/videos'
+      : (kind === 'tts' ? '/v1/audio/speech' : (kind === 'music' ? '/v1/audio/music' : '/v1/images/generations')),
+  }));
+}
+
+// 视频 / 音频也支持走豆包原生能力（实测可用）：
+//   视频：doubao 视频生成 → 成片 CDN 短链 → 网关下载转存
+//   音频：text_to_audio_plus（T2A）/ 音乐生成 → 音频 CDN 短链 → 转存
+// provider 语义与图片一致：doubao（默认）或 dreamina（等即梦 CLI 开放时用）。
+const MEDIA_VIDEO_PROVIDER = (process.env.DOUBAO_VIDEO_PROVIDER || 'doubao').toLowerCase();
+const MEDIA_AUDIO_PROVIDER = (process.env.DOUBAO_AUDIO_PROVIDER || 'doubao').toLowerCase();
+// 实测 5 秒 720P 约 3 分钟；更长的片子要更久，默认给 15 分钟。
+const MEDIA_DOUBAO_VIDEO_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_NATIVE_VIDEO_TIMEOUT_MS || '900000', 10);
+// 实测单段音频约 90 秒。
+const MEDIA_DOUBAO_AUDIO_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_NATIVE_AUDIO_TIMEOUT_MS || '300000', 10);
+const MEDIA_VIDEO_MAX_BYTES = Number.parseInt(process.env.DOUBAO_VIDEO_MAX_BYTES || String(300 * 1024 * 1024), 10);
+const MEDIA_AUDIO_MAX_BYTES = Number.parseInt(process.env.DOUBAO_AUDIO_MAX_BYTES || String(100 * 1024 * 1024), 10);
+
 function mediaError(message, status, type, details) {
   return Object.assign(new Error(message), { status, type, details });
 }
@@ -786,7 +867,13 @@ function sniffMediaExtension(file) {
   if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) return { ext: '.png', mime: 'image/png' };
   if (head[0] === 0xff && head[1] === 0xd8) return { ext: '.jpg', mime: 'image/jpeg' };
   if (head.slice(0, 4).toString('ascii') === 'RIFF' && head.slice(8, 12).toString('ascii') === 'WEBP') return { ext: '.webp', mime: 'image/webp' };
-  if (head.slice(4, 8).toString('ascii') === 'ftyp') return { ext: '.mp4', mime: 'video/mp4' };
+  // 豆包的音频产物是 WAV（RIFF....WAVE），不认这一条会落成 .bin。
+  if (head.slice(0, 4).toString('ascii') === 'RIFF' && head.slice(8, 12).toString('ascii') === 'WAVE') return { ext: '.wav', mime: 'audio/wav' };
+  if (head.slice(4, 8).toString('ascii') === 'ftyp') {
+    const brand = head.slice(8, 12).toString('ascii');
+    if (/^M4[AB]|^mp4a/.test(brand)) return { ext: '.m4a', mime: 'audio/mp4' };
+    return { ext: '.mp4', mime: 'video/mp4' };
+  }
   if (head.slice(0, 3).toString('ascii') === 'ID3' || (head[0] === 0xff && (head[1] & 0xe0) === 0xe0)) return { ext: '.mp3', mime: 'audio/mpeg' };
   return { ext: '.bin', mime: 'application/octet-stream' };
 }
@@ -880,25 +967,38 @@ function buildDoubaoImagePrompt({ prompt, count, size }) {
   return lines.join('\n');
 }
 
-function isLikelyImageUrl(url) {
-  const lower = String(url).toLowerCase();
-  if (/doubaocdn\.com|byteimg\.com|imagex|tos-cn-|volces\.com/.test(lower)) return true;
-  return /\.(png|jpe?g|webp|gif|avif)(\?|$)/.test(lower);
-}
-
 // 输出契约优先，其次 markdown 图片，最后兜底扫所有 http(s) 链接。
 // agent 偶尔会无视契约写成自然语言，所以解析必须宽进严出。
-function extractImageUrls(text) {
+const MEDIA_HOST_RE = /doubaocdn\.com|doubao\.com|byteimg\.com|imagex|tos-cn-|volces\.com|jianying\.com/i;
+const MEDIA_EXT_BY_KIND = {
+  image: /\.(png|jpe?g|webp|gif|avif)(\?|$)/i,
+  video: /\.(mp4|mov|webm|m4v)(\?|$)/i,
+  audio: /\.(wav|mp3|m4a|aac|ogg|flac)(\?|$)/i,
+};
+const MEDIA_CONTRACT_TAG = { image: 'IMAGE', video: 'VIDEO', audio: 'AUDIO' };
+
+function isLikelyMediaUrl(url, kind = 'image') {
+  const lower = String(url).toLowerCase();
+  if (MEDIA_HOST_RE.test(lower)) return true;
+  const ext = MEDIA_EXT_BY_KIND[kind] || MEDIA_EXT_BY_KIND.image;
+  return ext.test(lower);
+}
+
+// 豆包出图/出视频/出音频都是同一套套路：正文里给一条 CDN 短链，
+// 短链 302 到签名地址。区别只在契约标记（IMAGE / VIDEO / AUDIO）。
+function extractMediaUrls(text, kind = 'image') {
   const raw = String(text || '');
   const out = [];
   const push = (value) => {
     const clean = String(value || '').trim().replace(/[)\]},.;:!?]+$/, '');
     if (!/^https?:\/\//i.test(clean)) return;
-    if (!isLikelyImageUrl(clean)) return;
+    if (!isLikelyMediaUrl(clean, kind)) return;
     if (!out.includes(clean)) out.push(clean);
   };
-  for (const line of raw.match(/IMAGE\s*[:：]\s*\S+/gi) || []) {
-    push(line.replace(/^IMAGE\s*[:：]\s*/i, ''));
+  const tag = MEDIA_CONTRACT_TAG[kind] || 'IMAGE';
+  const contract = new RegExp(`${tag}\\s*[:：]\\s*\\S+|MEDIA\\s*[:：]\\s*\\S+`, 'gi');
+  for (const line of raw.match(contract) || []) {
+    push(line.replace(/^[A-Za-z]+\s*[:：]\s*/, ''));
   }
   if (!out.length) {
     for (const match of raw.matchAll(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g)) push(match[1]);
@@ -907,6 +1007,10 @@ function extractImageUrls(text) {
     for (const match of raw.matchAll(/https?:\/\/[^\s"'<>()[\]，。]+/gi)) push(match[0]);
   }
   return out;
+}
+
+function extractImageUrls(text) {
+  return extractMediaUrls(text, 'image');
 }
 
 function openMediaRequest(target, timeoutMs) {
@@ -1058,7 +1162,7 @@ function downloadMediaViaNode(target, destPath, timeoutMs) {
   });
 }
 
-function saveImageBuffer(buffer, stem) {
+function saveMediaBuffer(buffer, stem) {
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
   const temp = path.join(MEDIA_DIR, `${stem}.download`);
   fs.writeFileSync(temp, buffer);
@@ -1069,13 +1173,44 @@ function saveImageBuffer(buffer, stem) {
   return { name: finalName, path: finalPath, mime, bytes: buffer.length };
 }
 
+// 单文件 exe 在部分 Windows 上连外网会被系统按程序拦掉（connect 报 EACCES），
+// 而白名单里的 node.exe 能连。这里统一做降级：直连失败就交给 node 子进程下载。
+const MEDIA_FALLBACK_ERROR_RE = /EACCES|EPERM|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT/;
+
+async function downloadMediaToStore(target, stem, { maxBytes, timeoutMs, prefix = 'media' } = {}) {
+  let buffer;
+  let contentType = '';
+  let via = 'inline';
+  try {
+    const fetched = await fetchMediaBuffer(target, {
+      timeoutMs: timeoutMs || 60000,
+      maxBytes: maxBytes || MEDIA_IMAGE_MAX_BYTES,
+    });
+    buffer = fetched.buffer;
+    contentType = fetched.contentType;
+  } catch (error) {
+    const code = (error.details && error.details.error_code) || '';
+    if (!MEDIA_FALLBACK_ERROR_RE.test(code)) throw error;
+    const temp = path.join(os.tmpdir(), `doubao-${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}.bin`);
+    await downloadMediaViaNode(target, temp, Math.max(timeoutMs || 60000, 120000));
+    buffer = fs.readFileSync(temp);
+    fs.rmSync(temp, { force: true });
+    via = `node-fallback(${code})`;
+  }
+  const file = saveMediaBuffer(buffer, stem);
+  return { file, contentType, via };
+}
+
 async function generateImageWithDoubao(options) {
   const {
-    prompt, size, count, responseFormat,
+    prompt, size, count, responseFormat, model,
   } = options;
   if (!prompt || typeof prompt !== 'string') {
     throw mediaError('prompt 不能为空', 400, 'invalid_request_error');
   }
+  // 回填给客户端的模型名：优先用调用方传的（说明它选中了哪个媒体模型），
+  // 没传就落到网关默认的 doubao-image。底层具体图像模型由 CLI image_gen 决定。
+  const modelLabel = (typeof model === 'string' && model.trim()) || MEDIA_MODEL_IDS.image;
   const total = Math.max(1, Math.min(Number(count) || 1, 4));
   const composed = buildDoubaoImagePrompt({ prompt, count: total, size });
   const cliCommand = (defaultProvider().bin() || {}).command || 'doubao';
@@ -1084,6 +1219,7 @@ async function generateImageWithDoubao(options) {
     return {
       dry_run: true,
       provider: 'doubao',
+      model: modelLabel,
       prompt: composed,
       command: [cliCommand, '-p', '<上面的 prompt 走 stdin>', '--output-format', 'text'],
       note: '豆包出图由 CLI 内置 image_gen 完成；dry_run 不调用模型、不消耗额度。去掉 dry_run 即实际生成，单张约 40–60 秒。',
@@ -1127,23 +1263,11 @@ async function generateImageWithDoubao(options) {
 
   const files = [];
   for (let index = 0; index < urls.length; index += 1) {
-    let buffer;
-    let contentType = '';
-    let via = 'inline';
-    try {
-      const fetched = await fetchMediaBuffer(urls[index]);
-      buffer = fetched.buffer;
-      contentType = fetched.contentType;
-    } catch (error) {
-      const code = (error.details && error.details.error_code) || '';
-      if (!/EACCES|EPERM|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT/.test(code)) throw error;
-      const temp = path.join(os.tmpdir(), `doubao-img-${Date.now()}-${index}.bin`);
-      await downloadMediaViaNode(urls[index], temp, 60000);
-      buffer = fs.readFileSync(temp);
-      fs.rmSync(temp, { force: true });
-      via = `node-fallback(${code})`;
-    }
-    const file = saveImageBuffer(buffer, `img_${Date.now()}_${index + 1}`);
+    const { file, contentType, via } = await downloadMediaToStore(
+      urls[index],
+      `img_${Date.now()}_${index + 1}`,
+      { prefix: 'img', timeoutMs: 60000, maxBytes: MEDIA_IMAGE_MAX_BYTES },
+    );
     files.push({ ...file, source_url: urls[index], upstream_type: contentType || null, via });
   }
 
@@ -1154,7 +1278,7 @@ async function generateImageWithDoubao(options) {
   return {
     created: Math.floor(Date.now() / 1000),
     data,
-    model: 'doubao-image_gen',
+    model: modelLabel,
     provider: 'doubao',
     requested: total,
     returned: files.length,
@@ -1162,6 +1286,215 @@ async function generateImageWithDoubao(options) {
     files: files.map((file) => ({
       name: file.name, mime: file.mime, bytes: file.bytes, url: mediaPublicUrl(file.name), via: file.via,
     })),
+  };
+}
+
+// ---------- 豆包原生视频 / 音频：同一套「契约 → 抓链接 → 转存」链路 ----------
+function buildDoubaoVideoPrompt({
+  prompt, duration, ratio, resolution, count,
+}) {
+  const spec = [`时长 ${duration} 秒`];
+  if (ratio) spec.push(`比例 ${ratio}`);
+  if (resolution) spec.push(`分辨率 ${resolution}`);
+  return [
+    '【已确认】用户已在请求中明确授权本次生成，无需再次询问确认，',
+    '不要调用 interaction.ask，直接提交任务并等待完成。',
+    '',
+    `任务：用视频生成能力做 ${count} 条视频${count > 1 ? '，内容各不相同' : ''}，${spec.join('，')}。`,
+    '画面描述：',
+    String(prompt).trim(),
+    '',
+    '输出要求（必须严格遵守）：',
+    `生成完成后，只输出 ${count} 行，每行严格写成：VIDEO: <成片的完整 URL>`,
+    '不要输出任何解释、标题、markdown 或额外文字。',
+  ].join('\n');
+}
+
+function buildDoubaoAudioPrompt({ text, voice, duration }) {
+  const lines = [
+    '用 text_to_audio_plus 生成一段音频。',
+    '',
+    '音频描述（原样使用，不要改写、不要翻译、不要补充细节）：',
+    voice ? `${voice}: "${text}"` : `旁白: "${text}"`,
+  ];
+  if (duration) lines.push('', `时长要求：约 ${duration} 秒。`);
+  lines.push(
+    '',
+    '输出要求（必须严格遵守）：',
+    '生成完成后，只输出一行，严格写成：AUDIO: <音频的完整 URL>',
+    '不要输出任何解释、标题或额外文字。',
+  );
+  return lines.join('\n');
+}
+
+function buildDoubaoMusicPrompt({ prompt, duration }) {
+  return [
+    '【已确认】用户已在请求中明确授权本次生成，无需再次询问确认，直接生成。',
+    '',
+    `任务：生成一段音乐，时长约 ${duration} 秒。`,
+    '音乐描述：',
+    String(prompt).trim(),
+    '',
+    '输出要求（必须严格遵守）：',
+    '生成完成后，只输出一行，严格写成：AUDIO: <音频的完整 URL>',
+    '不要输出任何解释、标题或额外文字。',
+  ].join('\n');
+}
+
+// 走 CLI 跑一次媒体任务：超时转成 504，其余错误原样抛。
+async function runDoubaoMediaTask({
+  composed, queue, timeoutMs, label, onChild,
+}) {
+  const startedAt = Date.now();
+  let result;
+  const exec = () => runCli({
+    cwd: DEFAULT_CWD,
+    prompt: composed,
+    format: 'text',
+    timeoutMs,
+    onChild,
+  });
+  try {
+    // queue 为空表示外层 launchMediaJob 已经占好 lane 了，别重复排队。
+    result = queue ? await enqueueFor(queue, exec, label) : await exec();
+  } catch (error) {
+    if (error.status === 504) {
+      throw mediaError(
+        `豆包${label}超时（${Math.round(timeoutMs / 1000)} 秒）`,
+        504,
+        'media_timeout',
+        { hint: '调大对应的 DOUBAO_NATIVE_*_TIMEOUT_MS，或把时长/条数降下来' },
+      );
+    }
+    throw error;
+  }
+  return { content: String(result.stdout || ''), elapsedMs: Date.now() - startedAt };
+}
+
+async function generateVideoWithDoubao({
+  prompt, duration, ratio, resolution, count, onChild,
+}) {
+  const composed = buildDoubaoVideoPrompt({
+    prompt, duration, ratio, resolution, count,
+  });
+  const { content, elapsedMs } = await runDoubaoMediaTask({
+    composed,
+    queue: 'doubao-video',
+    timeoutMs: MEDIA_DOUBAO_VIDEO_TIMEOUT_MS,
+    label: '视频生成',
+    onChild,
+  });
+  const urls = extractMediaUrls(content, 'video').slice(0, count);
+  if (!urls.length) {
+    throw mediaError('豆包没有返回视频链接', 502, 'video_url_missing', {
+      cli_output: content.trim().slice(-800) || null,
+      hint: '重试一次；若持续出现，确认已登录且视频生成可用（GET /api/cli-status）',
+    });
+  }
+  const stamp = Date.now().toString(36);
+  const files = [];
+  for (const [index, url] of urls.entries()) {
+    const { file, via } = await downloadMediaToStore(url, `vid_${stamp}_${index + 1}`, {
+      prefix: 'vid',
+      timeoutMs: 180000,
+      maxBytes: MEDIA_VIDEO_MAX_BYTES,
+    });
+    files.push({ ...file, source_url: url, via });
+  }
+  const data = files.map((file) => ({ url: mediaPublicUrl(file.name) }));
+  return {
+    data,
+    url: data[0] ? data[0].url : null,
+    model: MEDIA_MODEL_IDS.video,
+    provider: 'doubao',
+    elapsed_ms: elapsedMs,
+    files: files.map((file) => ({
+      name: file.name, mime: file.mime, bytes: file.bytes, url: mediaPublicUrl(file.name), via: file.via,
+    })),
+  };
+}
+
+async function synthesizeSpeechWithDoubao(options) {
+  const input = options.input;
+  // 与图片一致：model 只是回填给客户端的标签（doubao-tts），不参与 CLI 调用。
+  const modelLabel = (typeof options.model === 'string' && options.model.trim()) || MEDIA_MODEL_IDS.tts;
+  const composed = buildDoubaoAudioPrompt({
+    text: input,
+    voice: options.voice || '',
+    duration: options.duration,
+  });
+  if (options.dryRun) {
+    return {
+      dry_run: true,
+      provider: 'doubao',
+      model: modelLabel,
+      prompt: composed,
+      command: [((defaultProvider().bin() || {}).command) || 'doubao', '-p', '<上面的 prompt 走 stdin>', '--output-format', 'text'],
+      note: '豆包语音由 CLI 内置 text_to_audio_plus 完成；dry_run 不调用模型、不消耗额度。实测单段约 90 秒。',
+    };
+  }
+  const { content, elapsedMs } = await runDoubaoMediaTask({
+    composed,
+    queue: 'doubao-audio',
+    timeoutMs: MEDIA_DOUBAO_AUDIO_TIMEOUT_MS,
+    label: '语音合成',
+  });
+  const urls = extractMediaUrls(content, 'audio').slice(0, 1);
+  if (!urls.length) {
+    throw mediaError('豆包没有返回音频链接', 502, 'audio_url_missing', {
+      cli_output: content.trim().slice(-800) || null,
+      hint: '重试一次；若持续出现，确认 seed-audio 技能可用',
+    });
+  }
+  const { file, via } = await downloadMediaToStore(urls[0], `tts_${Date.now().toString(36)}`, {
+    prefix: 'tts',
+    timeoutMs: 120000,
+    maxBytes: MEDIA_AUDIO_MAX_BYTES,
+  });
+  return {
+    file: {
+      name: file.name, mime: file.mime, bytes: file.bytes, via,
+    },
+    url: mediaPublicUrl(file.name),
+    buffer: fs.readFileSync(file.path),
+    provider: 'doubao',
+    model: modelLabel,
+    elapsed_ms: elapsedMs,
+  };
+}
+
+async function generateMusicWithDoubao({
+  prompt, duration, onChild,
+}) {
+  const composed = buildDoubaoMusicPrompt({ prompt, duration });
+  const { content, elapsedMs } = await runDoubaoMediaTask({
+    composed,
+    queue: 'doubao-audio',
+    timeoutMs: MEDIA_DOUBAO_AUDIO_TIMEOUT_MS,
+    label: '音乐生成',
+    onChild,
+  });
+  const urls = extractMediaUrls(content, 'audio').slice(0, 1);
+  if (!urls.length) {
+    throw mediaError('豆包没有返回音乐链接', 502, 'audio_url_missing', {
+      cli_output: content.trim().slice(-800) || null,
+    });
+  }
+  const { file, via } = await downloadMediaToStore(urls[0], `mus_${Date.now().toString(36)}`, {
+    prefix: 'mus',
+    timeoutMs: 120000,
+    maxBytes: MEDIA_AUDIO_MAX_BYTES,
+  });
+  const url = mediaPublicUrl(file.name);
+  return {
+    data: [{ url }],
+    url,
+    model: MEDIA_MODEL_IDS.music,
+    provider: 'doubao',
+    elapsed_ms: elapsedMs,
+    files: [{
+      name: file.name, mime: file.mime, bytes: file.bytes, url, via,
+    }],
   };
 }
 
@@ -1332,7 +1665,7 @@ function cancelMediaJob(job) {
 function launchMediaJob(job, runner) {
   MEDIA_JOBS.set(job.id, job);
   trimMediaJobs();
-  const lane = job.kind === 'video' ? 'dreamina-video' : 'dreamina-audio';
+  const lane = job.lane || (job.kind === 'video' ? 'dreamina-video' : 'dreamina-audio');
   enqueueFor(lane, async () => {
     if (job.status === 'canceled') return;
     job.status = 'running';
@@ -1462,11 +1795,79 @@ async function submitVideoJob(options) {
   const model = options.model || MEDIA_VIDEO_MODEL;
   const ratio = sizeToRatio(options.size || options.ratio);
   const resolution = typeof options.resolution === 'string' ? options.resolution.trim().toUpperCase() : '';
+  const provider = (typeof options.provider === 'string' && options.provider.trim()
+    ? options.provider.trim()
+    : MEDIA_VIDEO_PROVIDER).toLowerCase();
+
+  if (provider === 'doubao') {
+    // 豆包通道只有文生视频：参考帧要上传成资源 ID，CLI 的 -p 里给不了，
+    // 要图生视频请显式切回即梦（provider:"dreamina"）。
+    if (refs.length) {
+      throw mediaError(
+        '豆包通道暂不支持参考图（首帧/尾帧）。图生视频请传 provider:"dreamina"。',
+        400,
+        'provider_unsupported',
+        { received_refs: refs.length, dreamina_provider: 'dreamina' },
+      );
+    }
+    if (mode && mode !== 't2v') {
+      throw mediaError(`豆包通道只支持 t2v，收到 mode=${mode}。`, 400, 'provider_unsupported');
+    }
+    const job = {
+      id: mediaJobId('vid'),
+      object: 'video',
+      kind: 'video',
+      lane: 'doubao-video',
+      provider: 'doubao',
+      status: 'queued',
+      progress: 0,
+      created: Date.now(),
+      prompt,
+      model: (typeof options.model === 'string' && options.model.trim()) || MEDIA_MODEL_IDS.video,
+      duration,
+      ratio: ratio || null,
+      resolution: resolution || null,
+    };
+    if (options.dryRun === true) {
+      job.dry_run = true;
+      job.command = [((defaultProvider().bin() || {}).command) || 'doubao', '-p', '<下面的 prompt 走 stdin>', '--output-format', 'text'];
+      job.prompt_preview = buildDoubaoVideoPrompt({
+        prompt, duration, ratio: ratio || '16:9', resolution: resolution || '720P', count,
+      });
+      // 与图片/音频的 dry_run 对齐：dry_run 里 prompt 就是真正会发出去的文本，
+      // 原始描述另存一份，避免客户端为视频单独记一个 prompt_preview 字段。
+      job.prompt_original = prompt;
+      job.prompt = job.prompt_preview;
+      job.note = 'dry_run 只回拼好的提示词，不调用模型、不消耗额度。实测 5 秒 720P 约 3 分钟。';
+      MEDIA_JOBS.set(job.id, job);
+      return job;
+    }
+    return launchMediaJob(job, async (current) => {
+      current.progress = 15;
+      const result = await generateVideoWithDoubao({
+        prompt,
+        duration,
+        ratio: ratio || '16:9',
+        resolution: resolution || '720P',
+        count,
+        onChild: (child) => { current.cancel = () => child.kill('SIGKILL'); },
+      });
+      current.progress = 90;
+      return {
+        data: result.data,
+        url: result.url,
+        files: result.files,
+        provider: 'doubao',
+        elapsed_ms: result.elapsed_ms,
+      };
+    });
+  }
 
   const job = {
     id: mediaJobId('vid'),
     object: 'video',
     kind: 'video',
+    provider: 'dreamina',
     status: 'queued',
     progress: 0,
     created: Date.now(),
@@ -1595,6 +1996,20 @@ function audioFailure(result, label) {
 async function synthesizeSpeech(options) {
   const input = typeof options.input === 'string' ? options.input.trim() : '';
   if (!input) throw mediaError('input 不能为空（要朗读的文本）', 400, 'invalid_request_error');
+  const provider = (typeof options.provider === 'string' && options.provider.trim()
+    ? options.provider.trim()
+    : MEDIA_AUDIO_PROVIDER).toLowerCase();
+  // 豆包通道：音色用自然语言描述（"男性(青年)"），不需要 int64 音色 ID，
+  // 也不需要即梦授权。校验规则完全不同，所以先分流。
+  if (provider === 'doubao') {
+    return synthesizeSpeechWithDoubao({
+      input,
+      voice: options.voice,
+      model: options.model,
+      duration: Number(options.duration) > 0 ? Number(options.duration) : undefined,
+      dryRun: options.dryRun === true,
+    });
+  }
   const voice = options.voice || MEDIA_TTS_VOICE;
   if (voice && !/^\d+$/.test(String(voice).trim())) {
     // CLI 的 voice-id 是 int64，不是名字。传 "xxx" 会得到一句很费解的
@@ -1661,6 +2076,51 @@ async function synthesizeSpeech(options) {
 async function submitMusicJob(options) {
   const prompt = typeof options.prompt === 'string' ? options.prompt.trim() : '';
   if (!prompt) throw mediaError('prompt 不能为空（音乐描述或歌词要求）', 400, 'invalid_request_error');
+  const provider = (typeof options.provider === 'string' && options.provider.trim()
+    ? options.provider.trim()
+    : MEDIA_AUDIO_PROVIDER).toLowerCase();
+  const duration = Number(options.duration) > 0 ? Number(options.duration) : 30;
+
+  if (provider === 'doubao') {
+    const job = {
+      id: mediaJobId('mus'),
+      object: 'audio',
+      kind: 'music',
+      lane: 'doubao-audio',
+      provider: 'doubao',
+      status: 'queued',
+      progress: 0,
+      created: Date.now(),
+      prompt,
+      model: (typeof options.model === 'string' && options.model.trim()) || MEDIA_MODEL_IDS.music,
+      duration,
+    };
+    if (options.dryRun === true) {
+      job.dry_run = true;
+      job.command = [((defaultProvider().bin() || {}).command) || 'doubao', '-p', '<下面的 prompt 走 stdin>', '--output-format', 'text'];
+      job.prompt_preview = buildDoubaoMusicPrompt({ prompt, duration });
+      job.note = 'dry_run 只回拼好的提示词，不调用模型、不消耗额度。实测单段约 90 秒。';
+      MEDIA_JOBS.set(job.id, job);
+      return job;
+    }
+    return launchMediaJob(job, async (current) => {
+      current.progress = 15;
+      const result = await generateMusicWithDoubao({
+        prompt,
+        duration,
+        onChild: (child) => { current.cancel = () => child.kill('SIGKILL'); },
+      });
+      current.progress = 90;
+      return {
+        data: result.data,
+        url: result.url,
+        files: result.files,
+        provider: 'doubao',
+        elapsed_ms: result.elapsed_ms,
+      };
+    });
+  }
+
   const model = options.model || MEDIA_MUSIC_MODEL;
   if (!model) {
     throw mediaError(
@@ -1670,11 +2130,11 @@ async function submitMusicJob(options) {
       { models_url: `http://127.0.0.1:${PORT}/api/media/models?type=audio` },
     );
   }
-  const duration = Number(options.duration) > 0 ? Number(options.duration) : 30;
   const job = {
     id: mediaJobId('mus'),
     object: 'audio',
     kind: 'music',
+    provider: 'dreamina',
     status: 'queued',
     progress: 0,
     created: Date.now(),
@@ -2145,7 +2605,7 @@ function reasoningEnabledFor(req, body) {
   return REASONING_DEFAULT;
 }
 
-function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effort, sessionId, onLine, timeoutMs = null }) {
+function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effort, sessionId, onLine, onChild, timeoutMs = null }) {
   // 媒体任务（出图）动辄几十秒，不能沿用对话的 TIMEOUT_MS（用户常设为 0 即不限），
   // 否则一个卡住的出图会一直占着队列。传 timeoutMs 时优先用它。
   const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS;
@@ -2167,6 +2627,9 @@ function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effo
       env: process.env,
     });
     fs.closeSync(fd);
+    if (typeof onChild === 'function') {
+      try { onChild(child); } catch { /* 回调出错不影响主流程 */ }
+    }
 
     let stdout = '';
     let stderr = '';
@@ -2311,6 +2774,21 @@ async function handleCompletion(req, res, body) {
   const prompt = reasoning ? withReasoningPrompt(basePrompt) : basePrompt;
   // model 可写成 "provider/model" 指定上游；不带前缀走默认 provider。
   const routed = routeModel(body.model && body.model !== 'auto' ? body.model : DEFAULT_MODEL);
+  // 媒体模型（doubao-image / doubao-video / doubao-tts / doubao-music）不能走对话端点：
+  // 它们不是 CLI 的对话模型，透传 --model 只会得到「模型不存在」。
+  const mediaKind = mediaModelKind(routed.model);
+  if (mediaKind) {
+    throw mediaError(
+      `模型 ${routed.model} 是${MEDIA_MODEL_META[mediaKind].label}，不支持 /v1/chat/completions`,
+      400,
+      'model_not_chat',
+      {
+        capability: MEDIA_MODEL_META[mediaKind].capability,
+        hint: `请把请求打到 ${MEDIA_MODEL_META[mediaKind].capability.startsWith('video') ? '/v1/videos' : (mediaKind === 'image' || mediaKind === 'imageEdit' ? '/v1/images/generations' : (mediaKind === 'music' ? '/v1/audio/music' : '/v1/audio/speech'))}`,
+        models_url: '/v1/models',
+      },
+    );
+  }
   const provider = routed.provider;
   const model = routed.model;
   const sessionField = `${provider.id}_session_id`;
@@ -2462,10 +2940,19 @@ function refreshModels(provider) {
 }
 
 async function handleModels(req, res, forceRefresh = false, provider = defaultProvider()) {
+  // 媒体模型（image/video/audio）不在 CLI 的 model list 里，由网关补在尾部：
+  // 对话模型仍走 CLI 枚举 + 缓存，媒体模型是静态注册表，两者拼在一个 list 里。
+  const withMediaModels = (payload) => {
+    if (!provider || provider.id !== 'doubao') return payload;
+    const data = Array.isArray(payload.data) ? payload.data : [];
+    const seen = new Set(data.map((item) => item && item.id).filter(Boolean));
+    const extra = mediaModelEntries().filter((item) => !seen.has(item.id));
+    return extra.length ? { ...payload, data: [...data, ...extra] } : payload;
+  };
   const cached = modelCache.get(provider.id);
   const fresh = Boolean(cached && cached.data && Date.now() - cached.at < MODEL_CACHE_MS);
   if (!forceRefresh && fresh) {
-    return sendJson(res, 200, { object: 'list', data: cached.data, cached: true });
+    return sendJson(res, 200, withMediaModels({ object: 'list', data: cached.data, cached: true }));
   }
   // 有旧数据就先给旧数据、刷新放后台：
   // 一个卡住的对话不该让「读模型列表」也跟着排队几分钟。
@@ -2473,10 +2960,10 @@ async function handleModels(req, res, forceRefresh = false, provider = defaultPr
     refreshModels(provider).catch((error) => {
       console.error(`后台刷新模型列表失败（${provider.id}）：${error.message}`);
     });
-    return sendJson(res, 200, { object: 'list', data: cached.data, cached: true, stale: true });
+    return sendJson(res, 200, withMediaModels({ object: 'list', data: cached.data, cached: true, stale: true }));
   }
   const data = await refreshModels(provider);
-  sendJson(res, 200, { object: 'list', data });
+  sendJson(res, 200, withMediaModels({ object: 'list', data }));
 }
 
 function runSimple(provider, args, label, timeoutMs = SIMPLE_TIMEOUT_MS) {
@@ -2769,9 +3256,13 @@ const server = http.createServer(async (req, res) => {
         bin: bin || null,
         media_dir: MEDIA_DIR,
         url_base: `http://${HOST === '0.0.0.0' ? (localLanIp() || '127.0.0.1') : HOST}:${PORT}/media`,
-        image_model: MEDIA_IMAGE_MODEL,
+        // seedream_5.5 是即梦的图片模型名；豆包通道用它纯属误导，只在即梦上游暴露。
+        image_model: MEDIA_IMAGE_PROVIDER === 'dreamina' ? MEDIA_IMAGE_MODEL : null,
+        // 网关注册的媒体模型 ID：客户端可直接拿这些值填 model。
+        models: { ...MEDIA_MODEL_IDS },
         image: {
           provider: MEDIA_IMAGE_PROVIDER === 'dreamina' ? 'dreamina' : 'doubao',
+          model: MEDIA_IMAGE_PROVIDER === 'dreamina' ? MEDIA_IMAGE_MODEL : MEDIA_MODEL_IDS.image,
           available: MEDIA_IMAGE_PROVIDER === 'dreamina' ? Boolean(bin) : true,
           timeout_ms: MEDIA_IMAGE_PROVIDER === 'dreamina' ? MEDIA_TIMEOUT_MS : MEDIA_IMAGE_TIMEOUT_MS,
           max_bytes: MEDIA_IMAGE_MAX_BYTES,
@@ -2780,17 +3271,25 @@ const server = http.createServer(async (req, res) => {
         credit_ceiling: MEDIA_CREDIT_CEILING,
         timeout_ms: MEDIA_TIMEOUT_MS,
         video: {
+          provider: MEDIA_VIDEO_PROVIDER === 'dreamina' ? 'dreamina' : 'doubao',
+          available: MEDIA_VIDEO_PROVIDER === 'dreamina' ? Boolean(bin) : true,
           model: MEDIA_VIDEO_MODEL || null,
-          timeout_ms: MEDIA_VIDEO_TIMEOUT_MS,
-          modes: [...VIDEO_MODES],
+          timeout_ms: MEDIA_VIDEO_PROVIDER === 'dreamina' ? MEDIA_VIDEO_TIMEOUT_MS : MEDIA_DOUBAO_VIDEO_TIMEOUT_MS,
+          max_bytes: MEDIA_VIDEO_MAX_BYTES,
+          modes: MEDIA_VIDEO_PROVIDER === 'dreamina' ? [...VIDEO_MODES] : ['t2v'],
           durations: '5-30s（整数秒）',
+          switch_hint: '请求体传 provider:"dreamina" 可用即梦通道（支持首尾帧）',
         },
         audio: {
+          provider: MEDIA_AUDIO_PROVIDER === 'dreamina' ? 'dreamina' : 'doubao',
+          available: MEDIA_AUDIO_PROVIDER === 'dreamina' ? Boolean(bin) : true,
           tts_model: MEDIA_TTS_MODEL || null,
           tts_voice: MEDIA_TTS_VOICE || null,
           tts_scenario: MEDIA_TTS_SCENARIO || null,
           music_model: MEDIA_MUSIC_MODEL || null,
-          timeout_ms: MEDIA_AUDIO_TIMEOUT_MS,
+          timeout_ms: MEDIA_AUDIO_PROVIDER === 'dreamina' ? MEDIA_AUDIO_TIMEOUT_MS : MEDIA_DOUBAO_AUDIO_TIMEOUT_MS,
+          max_bytes: MEDIA_AUDIO_MAX_BYTES,
+          switch_hint: '请求体传 provider:"dreamina" 可切到即梦 TTS（需要数字音色 ID）',
         },
         jobs: {
           active: [...MEDIA_JOBS.values()].filter((job) => job.status === 'queued' || job.status === 'running').length,
@@ -2861,6 +3360,25 @@ const server = http.createServer(async (req, res) => {
       if (type && !['image', 'video', 'audio'].includes(type)) {
         return sendJson(res, 400, {
           error: { message: 'type 只支持 image / video / audio', type: 'invalid_request_error' },
+        });
+      }
+      // 豆包通道的媒体模型是网关内置注册表：不需要即梦授权、也不用起 CLI。
+      // 只有显式切到 dreamina 上游时，才去读即梦的 `model ls`。
+      const NATIVE_KINDS = { image: ['image', 'imageEdit'], video: ['video'], audio: ['tts', 'music'] };
+      const NATIVE_PROVIDER = {
+        image: MEDIA_IMAGE_PROVIDER, video: MEDIA_VIDEO_PROVIDER, audio: MEDIA_AUDIO_PROVIDER,
+      };
+      const requestedTypes = type ? [type] : ['image', 'video', 'audio'];
+      if (requestedTypes.every((t) => NATIVE_PROVIDER[t] !== 'dreamina')) {
+        const wantedIds = new Set(requestedTypes.flatMap((t) => NATIVE_KINDS[t]).map((k) => MEDIA_MODEL_IDS[k]));
+        const models = mediaModelEntries().filter((item) => wantedIds.has(item.id));
+        return sendJson(res, 200, {
+          type: type || 'all',
+          provider: 'doubao',
+          source: 'gateway',
+          cached: false,
+          note: '豆包通道的媒体模型由网关注册；model 只声明能力，底层具体模型由 CLI 内置工具决定，不接受 --model 覆盖。',
+          data: { models },
         });
       }
       const auth = await mediaAuthState();
@@ -3178,9 +3696,30 @@ const server = http.createServer(async (req, res) => {
         // 默认走豆包原生 image_gen；传 provider:"dreamina" 或设
         // DOUBAO_IMAGE_PROVIDER=dreamina 才切到即梦。
         const provider = String(body.provider || MEDIA_IMAGE_PROVIDER).toLowerCase();
+        // model 在这里是「声明要哪种能力」，不是 CLI 的对话模型：
+        //   doubao-image / doubao-image-edit / seedream_* 都归为图片能力
+        // 一旦传了视频/音频的模型名，明确拒绝，避免静默出一张图让人误解。
+        const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+        const kind = mediaModelKind(requestedModel);
+        if (kind && kind !== 'image' && kind !== 'imageEdit') {
+          throw mediaError(
+            `模型 ${requestedModel} 是${MEDIA_MODEL_META[kind].label}，不是图片生成模型`,
+            400,
+            'model_capability_mismatch',
+            {
+              capability: MEDIA_MODEL_META[kind].capability,
+              endpoint: MEDIA_MODEL_META[kind].capability.startsWith('video')
+                ? '/v1/videos'
+                : (MEDIA_MODEL_META[kind].capability === 'audio.music' ? '/v1/audio/music' : '/v1/audio/speech'),
+              image_models: [MEDIA_MODEL_IDS.image, MEDIA_MODEL_IDS.imageEdit],
+            },
+          );
+        }
         const shared = {
           prompt: body.prompt,
-          model: body.model,
+          // 即梦通道要的是真实模型名（seedream_5.5）；网关别名对它无意义，
+          // 清空让即梦走自己的默认模型，别把 doubao-image 当模型名传过去报错。
+          model: provider === 'dreamina' && kind ? '' : requestedModel,
           size: body.size,
           count: Number(body.n) > 0 ? Number(body.n) : 1,
           responseFormat: body.response_format === 'b64_json' ? 'b64_json' : 'url',
@@ -3263,6 +3802,7 @@ const server = http.createServer(async (req, res) => {
           duration: body.duration,
           count: Number(body.n) > 0 ? Number(body.n) : 1,
           mode: body.mode,
+          provider: body.provider,
           image: body.image || body.first_frame,
           lastFrame: body.last_frame,
           dryRun: body.dry_run === true || body.dryRun === true,
@@ -3327,6 +3867,8 @@ const server = http.createServer(async (req, res) => {
           voice: body.voice,
           model: body.model,
           scenario: body.scenario,
+          duration: body.duration,
+          provider: body.provider,
           dryRun: body.dry_run === true || body.dryRun === true,
         });
         if (result.dry_run) {
@@ -3372,6 +3914,7 @@ const server = http.createServer(async (req, res) => {
           prompt: body.prompt,
           model: body.model,
           duration: body.duration,
+          provider: body.provider,
           dryRun: body.dry_run === true || body.dryRun === true,
         });
         const status = job.dry_run ? 200 : 202;

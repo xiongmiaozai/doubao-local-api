@@ -496,11 +496,30 @@ curl http://127.0.0.1:8787/health
 
 ### `GET /v1/models`
 
-从 `doubao model list --output-format json` 动态读取模型列表。
+对话模型从 `doubao model list --output-format json` 动态读取（缓存 60 秒）；末尾追加**网关注册的媒体模型**。
 
 ```bash
 curl http://127.0.0.1:8787/v1/models
 ```
+
+媒体模型不是 CLI 的对话模型，也不能透传 `--model`：它们是对外的「能力入口」，用来让客户端像选模型一样选到图片/视频/音频，并由网关翻译成对应端点。
+
+| 模型 ID | 能力 | 端点 |
+|---|---|---|
+| `doubao-image` | `image.generation` | `POST /v1/images/generations` |
+| `doubao-image-edit` | `image.edit` | `POST /v1/images/generations` |
+| `doubao-video` | `video.generation` | `POST /v1/videos` |
+| `doubao-tts` | `audio.speech` | `POST /v1/audio/speech` |
+| `doubao-music` | `audio.music` | `POST /v1/audio/music` |
+
+每条会带 `capability` / `modality` / `endpoint` 三个额外字段，便于客户端区分。行为约定：
+
+- `model` 传媒体模型 → 对应端点正常工作，响应里 `model` 回填成该 ID；
+- `model` 传**跨能力**的媒体模型（例如图片端点传 `doubao-video`）→ `400 model_capability_mismatch`，并给出正确端点；
+- 把媒体模型发给 `/v1/chat/completions` → `400 model_not_chat`，`hint` 指向应使用的端点；
+- `seedream_5.5` 这类底层模型名按图片能力处理（豆包通道仍由 `image_gen` 决定实际模型）。
+
+ID 可用 `DOUBAO_IMAGE_MODEL_ID` / `DOUBAO_IMAGE_EDIT_MODEL_ID` / `DOUBAO_VIDEO_MODEL_ID` / `DOUBAO_TTS_MODEL_ID` / `DOUBAO_MUSIC_MODEL_ID` 改名。`GET /api/media/models?type=image|video|audio` 在豆包通道直接返回这份注册表，不需要即梦授权。
 
 ### `POST /v1/chat/completions`
 
