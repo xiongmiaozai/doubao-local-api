@@ -1380,7 +1380,8 @@
     try {
       const data = await api('/api/media/login', { method: 'POST' });
       if (data.url) {
-        $('mediaHint').innerHTML = '授权链接（5 分钟内有效）：<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noreferrer">' + escapeHtml(data.url) + '</a>，浏览器确认后点「刷新」。';
+        const expires = data.challenge && data.challenge.expiresAt ? '（有效期至 ' + new Date(data.challenge.expiresAt).toLocaleTimeString() + '）' : '';
+        $('mediaHint').innerHTML = '授权链接' + escapeHtml(expires) + '：<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noreferrer">' + escapeHtml(data.url) + '</a>，浏览器确认后点「刷新」。';
         toast('已生成授权链接', 'ok');
       } else {
         toast('未拿到授权链接，请查看响应', 'err');

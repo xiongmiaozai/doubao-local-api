@@ -1978,8 +1978,14 @@ const server = http.createServer(async (req, res) => {
       }
       const result = await runMediaCli(['auth', 'login', '--no-browser', '--non-interactive', '--format', 'json'], { timeoutMs: 45000 });
       const data = result.data || {};
-      const challenges = collectIds(data, /^(url|webUrl|loginUrl|deviceCode|userCode)$/i);
-      const url = challenges.find((item) => /^https?:\/\//.test(item)) || null;
+      // 真实字段是 challenge.verificationUriComplete / verificationUri，
+      // 不是笼统的 url；按优先级挑一个能给用户直接点开的。
+      const challenge = (data && data.challenge) || data;
+      const candidates = collectIds(challenge, /^(verificationUriComplete|verificationUri|url|webUrl|loginUrl)$/i)
+        .filter((item) => /^https?:\/\//i.test(item));
+      const url = (challenge && (challenge.verificationUriComplete || challenge.verificationUri))
+        || candidates[0]
+        || null;
       if (!result.ok && !url) {
         return sendJson(res, 502, {
           error: {
