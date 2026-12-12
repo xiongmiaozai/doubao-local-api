@@ -95,9 +95,11 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 | `GET /api/cli-status` | 执行 `doubao auth status --verify`，返回登录状态 |
 | `POST /api/check-payload` | 提示词长度预检：传入与 chat 相同的请求体，返回总字符数、每条消息占比、是否超过 CLI 的 262144 上限 |
 | `GET /api/providers` | 上游 CLI 列表：可执行路径、是否可用、默认上游、`provider/model` 路由说明 |
-| `GET /api/media` | 图片上游（即梦 CLI）状态：版本、授权、画布 ID、模型与积分上限 |
+| `GET /api/media` | 媒体上游（即梦 CLI）状态：版本、授权、画布 ID、模型、积分上限、各队列任务数 |
 | `POST /api/media/login` | 发起即梦授权，返回可在浏览器打开的授权链接 |
 | `POST /api/media/project` | 当前账号下没有画布时，创建一个并设为当前画布 |
+| `GET /api/media/voices` | TTS 可用音色清单（`voice-id` 是数字 int64，不是名字）。缓存 5 分钟 |
+| `GET /api/media/models?type=video\|audio\|image` | 即梦模型目录，含各自支持的时长、比例、数量上限。缓存 5 分钟 |
 
 密钥保存在 `%USERPROFILE%\.doubao-local-api\keys.json`（可用 `DOUBAO_DATA_DIR` 覆盖），源码运行与打包 exe 共用同一份。
 
@@ -128,7 +130,14 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 | `DOUBAO_MEDIA_PROJECT` | 空 | 指定即梦画布 ID；为空时用 `canvas current` 返回的当前画布 |
 | `DOUBAO_IMAGE_MODEL` | `seedream_5.5` | 图片生成默认模型，可被请求体 `model` 覆盖 |
 | `DOUBAO_MEDIA_CREDIT_CEILING` | `30` | 单次生成的积分上限（`--credit-ceiling`）；报价超过它会在扣分前停止。设为 0 表示不设限 |
-| `DOUBAO_MEDIA_TIMEOUT_MS` | `180000` | 单次媒体生成的总超时，与对话超时策略分开，避免长任务卡死队列 |
+| `DOUBAO_MEDIA_TIMEOUT_MS` | `180000` | 单张图片生成的总超时，与对话超时策略分开，避免长任务卡死队列 |
+| `DOUBAO_VIDEO_MODEL` | 空（CLI 默认） | 视频默认模型；留空时由 CLI 按 `model ls --type video` 自行决定 |
+| `DOUBAO_VIDEO_TIMEOUT_MS` | `600000` | 视频任务看门狗，默认 10 分钟。`--wait` 的上限会自动比它少 20 秒，让 CLI 先返回超时而不是被硬杀 |
+| `DOUBAO_AUDIO_TIMEOUT_MS` | `180000` | TTS 与音乐单次生成超时 |
+| `DOUBAO_TTS_MODEL` | 空 | TTS 默认模型；为空时 CLI 用内置默认音色模型 |
+| `DOUBAO_TTS_VOICE` | 空 | TTS 默认音色 ID，**必须是数字**（如 `1001`），列表见 `GET /api/media/voices` |
+| `DOUBAO_TTS_SCENARIO` | 空 | TTS 场景：`text-reading`（朗读）/ `omni-dubbing`（全能配音）。**只能在同时有 model 时传**，否则 CLI 本地校验会拒绝 |
+| `DOUBAO_MUSIC_MODEL` | 空 | 音乐生成默认模型，列表见 `GET /api/media/models?type=audio` |
 | `DOUBAO_CLI` | 自动 | 手动指定 CLI 命令路径 |
 | `DOUBAO_NODE` | 自动 | 打包成 exe 后，手动指定用来运行豆包 CLI 的 `node.exe` 路径 |
 
@@ -260,12 +269,19 @@ PROVIDERS[myProvider.id] = myProvider;
 2. **会话不通用**：豆包有 `--resume`，各家会话语义不同。当前策略是把整段 messages 压成一段文本重发（`messagesToPrompt`），最可移植但 token 消耗更高。
 3. **打包不含 CLI**：CLI 是外部依赖，exe 只是壳，目标机需要先装好对应 CLI 并登录。
 
-## 图片生成（走即梦 CLI）
+## 媒体生成：图片 / 视频 / 音频（走即梦 CLI）
 
 豆包 CLI 的 `image_gen` / `video_generation` / `text_to_audio_plus` 是 agent 内置工具，
 产物是 RichMediaCard 和短链，网关拿不到结构化结果。所以媒体能力单独走即梦官方 CLI
 （`dreamina-canvas`，随豆包桌面端下发到 `connector_runtime`）：它支持
 `--non-interactive --format json`，能把「提交 → 等待 → 下载」串成一条可编程链路。
+
+| 能力 | 接口 | 形态 |
+|---|---|---|
+| 文生图 / 图生图 | `POST /v1/images/generations`、`/v1/images/edits` | 同步 |
+| 文生视频 / 首尾帧 / 多模态 | `POST /v1/videos` + `GET /v1/videos/{id}` | **异步** |
+| 语音合成 TTS | `POST /v1/audio/speech` | 同步，返回音频字节 |
+| 音乐生成 | `POST /v1/audio/music` + `GET /v1/jobs/{id}` | **异步** |
 
 ### `POST /v1/images/generations`
 
@@ -294,7 +310,7 @@ curl http://127.0.0.1:8787/v1/images/generations \
 | `size` | 支持像素写法 `1024x1024` / `1792x1024`，也支持直接写比例 `1:1` / `16:9`。像素会按最接近的比例映射，并换算分辨率档位（≥1536 长边为 2K） |
 | `n` | 生成数量，受模型自身上限约束 |
 | `response_format` | `url`（默认）或 `b64_json` |
-| `dry_run` | 设为 `true` 时只返回拼好的命令，不连接服务端、不扣积分 |
+| `dry_run` | 设为 `true` 时只校验并返回命令，不连接服务端、不扣积分 |
 
 ### `POST /v1/images/edits`
 
@@ -306,6 +322,108 @@ curl http://127.0.0.1:8787/v1/images/edits \
 
 `image` 需要是**公网可访问**的 http(s) URL（CLI 用 `--ref uri:` 直接引用）。
 `data:` URI 和本地文件暂不支持——那需要先 `resource upload` 换资源 ID，后续版本再补。
+
+### `POST /v1/videos`（异步）
+
+视频要几分钟，HTTP 连接等不起，所以提交只返回任务，产物靠轮询拿：
+
+```bash
+# 1. 提交：立刻返回 202 + job
+curl -X POST http://127.0.0.1:8787/v1/videos \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"雨夜霓虹街头的橘猫缓缓回头","size":"1280x720","duration":5}'
+
+# 2. 轮询（status: queued → running → succeeded）
+curl http://127.0.0.1:8787/v1/videos/vid_xxxxxx
+# → {"status":"succeeded","url":"http://…/media/vid_xxx.mp4","files":[…]}
+
+# 3. 取消（kill 子进程，队列中未开始的任务直接跳过）
+curl -X DELETE http://127.0.0.1:8787/v1/videos/vid_xxxxxx
+```
+
+| 字段 | 说明 |
+|---|---|
+| `prompt` | 必填 |
+| `mode` | `t2v`（文生）/ `first_last_frame`（首尾帧）/ `m2v`（多模态）。省略时按有无参考图自动选：有 `image` 就用 `first_last_frame` |
+| `image` | 首帧，公网 http(s) URL；也接受数组。给 `last_frame` 时是第二帧 |
+| `duration` | 5–30 的整数秒（Seedance 限制）。省略交给模型选 |
+| `size` / `ratio` | 映射成 `--ratio`，如 `1280x720` → `16:9` |
+| `resolution` | `720P` / `1080P`，省略由模型定 |
+| `n` | 数量，上限收在 4 |
+| `dry_run` | 只做本地校验并返回拼好的命令 |
+
+进度说明：任务受理后 `progress` 会跳到 35（从 `--emit-accepted` 的受理回执里拿到
+`node_id`），产物下载阶段到 80，完成才是 100。也就是说 `running` 期间能确认
+「上游确实接单了」，而不是干等。
+
+### `POST /v1/audio/speech`（同步返回音频字节）
+
+```bash
+# 默认直接返回 audio/mpeg 字节，可直接 > out.mp3
+curl -X POST http://127.0.0.1:8787/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"input":"你好，这是一段测试语音。","voice":"1001"}' -o out.mp3
+
+# 想要可分享 URL 就传 response_format: "json"
+curl -X POST http://127.0.0.1:8787/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"input":"你好","voice":"1001","response_format":"json"}'
+```
+
+| 字段 | 说明 |
+|---|---|
+| `input` | 必填，要朗读的文本 |
+| `voice` | 音色 ID，**必须是数字 int64**（如 `1001`）。传名字会被本地校验拒掉，所以网关提前返回 400 并给出 `voices_url` |
+| `model` | 可选，覆盖 `DOUBAO_TTS_MODEL` |
+| `scenario` | `text-reading` / `omni-dubbing`。**只有同时给了 `model` 才会传**，否则 CLI 会报「scenario configuration does not include a non-empty model」 |
+
+二进制响应会带一个 `X-Media-Url` 头，指向落盘后的 `/media/tts_xxx.mp3`，方便二次分发。
+
+### `POST /v1/audio/music`（异步）
+
+```bash
+curl -X POST http://127.0.0.1:8787/v1/audio/music \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"轻快的钢琴，适合片头","model":"<models?type=audio 里的 id>","duration":30}'
+curl http://127.0.0.1:8787/v1/jobs/mus_xxxxxx
+```
+
+`model` 必填（CLI 的规定），不知道填什么就先查 `GET /api/media/models?type=audio`。
+
+### 任务查询
+
+视频和音乐共用一套 id 空间：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /v1/jobs` | 最近 50 个任务（视频+音乐） |
+| `GET /v1/jobs/{id}` | 单个任务 |
+| `DELETE /v1/jobs/{id}` | 取消任务 |
+| `GET /v1/videos` / `GET /v1/videos/{id}` / `DELETE /v1/videos/{id}` | 视频专用别名 |
+
+任务状态只存在内存里，进程重启就丢——**产物文件已经落盘**，丢的只是「过程态」。
+需要断点续跑的场景，请直接记 `node_id` 与 `/media/` 下的文件名。
+
+### dry_run 的语义
+
+`dry_run: true` 不只是把命令拼出来给你看，而是**真的把这条命令交给 CLI 跑一遍
+`--dry-run`**（本地校验，不联网、不写草稿、不报价、不扣积分），所以响应里的
+`validation.validated` 表示上游确实认可这组参数：
+
+```json
+{
+  "dry_run": true,
+  "command": ["…dreamina-canvas.exe", "node", "create", "video", "…"],
+  "validation": {
+    "validated": true,
+    "plan": { "generation": { "mode": "t2v", "ratio": "16:9", "durationSeconds": 5 } },
+    "unverified": ["authentication", "project_access", "model_specification", "credit_quote"]
+  }
+}
+```
+
+`unverified` 是诚实清单：这些项要到真正提交时才会被检查（授权、画布、模型是否存在、
+积分够不够）。
 
 ### 首次使用：授权与画布
 
@@ -325,6 +443,8 @@ curl http://127.0.0.1:8787/v1/images/generations -H "Content-Type: application/j
   -d '{"prompt":"赛博朋克风格的城市夜景"}'
 ```
 
+授权链接是设备码流程，**有效期约 10 分钟**，过期就再 POST 一次 `/api/media/login`。
+
 ### 错误与边界
 
 | 状况 | 返回 |
@@ -332,12 +452,16 @@ curl http://127.0.0.1:8787/v1/images/generations -H "Content-Type: application/j
 | 未授权 | 401 `media_unauthorized`，带 `login_url` 与 `login_method` |
 | 没有画布 | 409 `media_project_missing`，提示建画布的命令 |
 | 报价超过积分上限 | 402 `credit_approval_required`，不扣积分（调大 `DOUBAO_MEDIA_CREDIT_CEILING` 后重启） |
-| 生成超时 | 504 `media_timeout`，超时值由 `DOUBAO_MEDIA_TIMEOUT_MS` 控制 |
+| 生成超时 | 504 `media_timeout`。图片看 `DOUBAO_MEDIA_TIMEOUT_MS`，视频看 `DOUBAO_VIDEO_TIMEOUT_MS` |
 | 找不到即梦 CLI | 503 `media_cli_missing`，可用 `DREAMINA_CANVAS_BIN` 指定 |
+| 参数不合法 | 400 `invalid_request_error`（duration 越界、本地图片路径、t2v 带图、非数字音色、缺 model 等） |
+| 异步任务失败 | 轮询结果里 `status: failed` + `error.message` / `error.cli_output`，HTTP 层面提交请求早就 202 了 |
+| 未知任务 ID | 404 `not_found` |
 | 产物文件 | `GET /media/<文件名>`，支持 Range（视频可拖动进度条）；`PUBLIC_MODE=1` 下不暴露 |
 
-媒体任务走独立的 `dreamina` 队列（串行），不占用对话的 `doubao` 队列；超时也单独计算，
-不会因为一张图跑太久把聊天接口拖住。
+队列按用途拆成三条：对话走 `doubao`，图片/TTS 走 `dreamina`，视频走 `dreamina-video`，
+音乐走 `dreamina-audio`。一个 5 分钟的视频不会把并发的图片请求堵在后面。
+超时也各自独立计算。
 
 ## 接口
 
@@ -459,6 +583,8 @@ DOUBAO_MODEL=person-deepseek-v4-1-flash-261017 node server.js
 1. 必须设置 `PUBLIC_MODE=1` 和 `DOUBAO_LOCAL_API_KEY`（或先在本机网页里生成密钥）。没有密钥时服务会拒绝启动。
 2. 服务继续监听 `127.0.0.1`，由同机反向代理负责 HTTPS 和公网入口。只有代理在另一台机器时才设置 `HOST=0.0.0.0`，并用防火墙只允许代理 IP 访问该端口。
 3. 反向代理**只**放行 `/v1/chat/completions`、`/v1/models` 和 `/health`；`/`、`/api/*` 一律拒绝。即使 `PUBLIC_MODE=1` 已在应用层禁用它们，代理层再挡一道更稳妥。
+   媒体接口（`/v1/images/*`、`/v1/videos*`、`/v1/audio/*`、`/v1/jobs*`）按需放行，
+   但 `/media/*` 在 `PUBLIC_MODE=1` 下不对外提供，产物 URL 只能本机访问。
 
 Nginx 示例：
 

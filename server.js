@@ -66,7 +66,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 const STARTED_AT = Date.now();
 // 请求体上限与 /api/info 共用同一个值，避免文档/展示与实际行为漂移。
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
@@ -579,6 +579,18 @@ const MEDIA_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_MEDIA_TIMEOUT_MS || 
 const MEDIA_CREDIT_CEILING = Number.parseInt(process.env.DOUBAO_MEDIA_CREDIT_CEILING || '30', 10);
 const MEDIA_IMAGE_MODEL = process.env.DOUBAO_IMAGE_MODEL || 'seedream_5.5';
 const MEDIA_PROJECT_ID = process.env.DOUBAO_MEDIA_PROJECT || '';
+// 视频动辄几分钟，默认给 10 分钟，和 --wait 的上限对齐。
+const MEDIA_VIDEO_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_VIDEO_TIMEOUT_MS || '600000', 10);
+// 留空时交给 CLI 自己按 model ls 选默认模型，避免写死一个会过期的名字。
+const MEDIA_VIDEO_MODEL = process.env.DOUBAO_VIDEO_MODEL || '';
+const MEDIA_TTS_MODEL = process.env.DOUBAO_TTS_MODEL || '';
+const MEDIA_TTS_VOICE = process.env.DOUBAO_TTS_VOICE || '';
+// CLI 的规则：--scenario 不能单独出现，必须同时给 --model，否则本地校验就报
+// "TTS scenario configuration does not include a non-empty model"。默认留空。
+const MEDIA_TTS_SCENARIO = process.env.DOUBAO_TTS_SCENARIO || '';
+const MEDIA_MUSIC_MODEL = process.env.DOUBAO_MUSIC_MODEL || '';
+// TTS 一般十几秒内完成，实际同步返回音频字节。
+const MEDIA_AUDIO_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_AUDIO_TIMEOUT_MS || '180000', 10);
 
 function mediaError(message, status, type, details) {
   return Object.assign(new Error(message), { status, type, details });
@@ -655,6 +667,10 @@ function runMediaCli(args, options = {}) {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const child = spawn(bin, args, { windowsHide: true, env: process.env });
+    // 长任务（视频）需要能中途取消，也要能从 stderr 读到受理回执，所以把句柄交出去。
+    if (typeof options.onChild === 'function') {
+      try { options.onChild(child); } catch { /* 回调自身出错不影响任务 */ }
+    }
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -682,7 +698,12 @@ function runMediaCli(args, options = {}) {
       });
     };
     child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+      if (typeof options.onStderr === 'function') {
+        try { options.onStderr(String(chunk), stderr); } catch { /* 回调自身出错不影响任务 */ }
+      }
+    });
     child.on('error', (error) => {
       if (timer) clearTimeout(timer);
       resolve({ ok: false, code: -1, json: null, error: { message: error.message }, stdout, stderr, timedOut, elapsedMs: Date.now() - startedAt, bin });
@@ -853,7 +874,7 @@ async function generateImageWithDreamina(options) {
     }
   }
   const projectId = options.dryRun
-    ? (MEDIA_PROJECT_ID || '<project-id>')
+    ? (MEDIA_PROJECT_ID || MEDIA_DRY_RUN_PROJECT)
     : await resolveMediaProjectId();
   const args = [
     'node', 'create', 'image',
@@ -877,6 +898,7 @@ async function generateImageWithDreamina(options) {
     return {
       dry_run: true,
       command: [findMediaCli() || 'dreamina-canvas', ...args],
+      validation: await probeMediaCommand(args),
       note: '这条命令不会被真正执行，也不会消耗积分。去掉 dry_run 即可实际生成。',
     };
   }
@@ -930,6 +952,480 @@ async function generateImageWithDreamina(options) {
   };
 }
 
+// ---------- 异步任务：视频 / 音乐 -------------------------------------------
+// 视频动辄几分钟，HTTP 连接等不起，所以做成「提交拿 job id → 轮询」。
+// 任务状态只存在内存里，进程重启即丢——产物文件已经落盘，丢的只是过程态。
+const MEDIA_JOBS = new Map();
+const MEDIA_JOB_KEEP = 300;
+
+function mediaJobId(prefix) {
+  return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function trimMediaJobs() {
+  if (MEDIA_JOBS.size <= MEDIA_JOB_KEEP) return;
+  const done = [...MEDIA_JOBS.values()]
+    .filter((job) => job.status === 'succeeded' || job.status === 'failed' || job.status === 'canceled')
+    .sort((a, b) => a.created - b.created);
+  for (const job of done) {
+    if (MEDIA_JOBS.size <= MEDIA_JOB_KEEP) break;
+    MEDIA_JOBS.delete(job.id);
+  }
+}
+
+function publicMediaJob(job) {
+  const out = {
+    id: job.id,
+    object: job.object,
+    kind: job.kind,
+    status: job.status,
+    progress: job.progress,
+    created: Math.floor(job.created / 1000),
+    created_at: new Date(job.created).toISOString(),
+    model: job.model || null,
+    prompt: job.prompt || null,
+  };
+  if (job.project_id && !job.dry_run) out.project_id = job.project_id;
+  if (job.started_at) {
+    out.started_at = new Date(job.started_at).toISOString();
+    out.elapsed_ms = (job.finished_at || Date.now()) - job.started_at;
+  }
+  if (job.finished_at) out.finished_at = new Date(job.finished_at).toISOString();
+  if (job.node_ids && job.node_ids.length) out.node_ids = job.node_ids;
+  if (job.result) Object.assign(out, job.result);
+  if (job.error) out.error = job.error;
+  if (job.dry_run) {
+    out.dry_run = true;
+    out.command = job.command;
+    if (job.validation) out.validation = job.validation;
+    if (job.note) out.note = job.note;
+  }
+  return out;
+}
+
+function cancelMediaJob(job) {
+  if (job.status === 'succeeded' || job.status === 'failed' || job.status === 'canceled') return false;
+  job.status = 'canceled';
+  job.finished_at = Date.now();
+  if (typeof job.cancel === 'function') {
+    try { job.cancel(); } catch { /* 进程可能已退出 */ }
+  }
+  return true;
+}
+
+// 视频和音频走各自的队列：一个 5 分钟的视频不该把并发的图片请求堵在后面。
+function launchMediaJob(job, runner) {
+  MEDIA_JOBS.set(job.id, job);
+  trimMediaJobs();
+  const lane = job.kind === 'video' ? 'dreamina-video' : 'dreamina-audio';
+  enqueueFor(lane, async () => {
+    if (job.status === 'canceled') return;
+    job.status = 'running';
+    job.started_at = Date.now();
+    job.progress = 10;
+    try {
+      const result = await runner(job);
+      if (job.status === 'canceled') return;
+      job.result = result;
+      job.progress = 100;
+      job.status = 'succeeded';
+    } catch (error) {
+      if (job.status === 'canceled') return;
+      job.status = 'failed';
+      job.progress = 100;
+      job.error = {
+        message: error.message || '生成失败',
+        type: error.type || 'media_generate_failed',
+        ...(error.status ? { http_status: error.status } : {}),
+        ...(error.details || {}),
+      };
+    } finally {
+      job.finished_at = job.finished_at || Date.now();
+      delete job.cancel;
+    }
+  }, job.kind).catch(() => { /* 失败原因已写进 job.error */ });
+  return job;
+}
+
+async function ensureMediaAuthorized() {
+  const auth = await mediaAuthState();
+  if (auth.authorized) return auth;
+  throw mediaError(
+    '即梦账号未授权。先 POST 到 login_url 拿到授权链接，在浏览器确认一次即可使用。',
+    401,
+    'media_unauthorized',
+    {
+      cli_error: auth.error || null,
+      login_url: `http://127.0.0.1:${PORT}/api/media/login`,
+      login_method: 'POST',
+    },
+  );
+}
+
+// 音色/模型清单要联网查，缓存 5 分钟，避免每次调接口都去问一遍。
+const MEDIA_LIST_CACHE = new Map();
+const MEDIA_LIST_TTL_MS = 5 * 60 * 1000;
+
+function mediaListCacheGet(key) {
+  const hit = MEDIA_LIST_CACHE.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > MEDIA_LIST_TTL_MS) {
+    MEDIA_LIST_CACHE.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function mediaListCacheSet(key, payload) {
+  MEDIA_LIST_CACHE.set(key, { at: Date.now(), payload });
+  return payload;
+}
+
+const VIDEO_MODES = new Set(['t2v', 'first_last_frame', 'm2v']);
+
+function normalizeVideoDuration(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 5 || value > 30) {
+    throw mediaError('duration 只支持 5–30 之间的整数秒（Seedance 系列的限制）', 400, 'invalid_request_error');
+  }
+  return value;
+}
+
+function normalizeFrameRefs(image, lastFrame) {
+  const refs = [];
+  const push = (value, name) => {
+    if (value === undefined || value === null || value === '') return;
+    if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) {
+      throw mediaError(`${name} 需要是公网可访问的 http(s) URL；本地文件与 data URI 暂不支持。`, 400, 'invalid_request_error');
+    }
+    refs.push(value);
+  };
+  if (Array.isArray(image)) image.forEach((item) => push(item, 'image'));
+  else push(image, 'image');
+  push(lastFrame, 'last_frame');
+  return refs;
+}
+
+function buildVideoArgs(options) {
+  const {
+    projectId, prompt, model, mode, ratio, resolution, duration, count, refs,
+  } = options;
+  const args = ['node', 'create', 'video', '--project-id', projectId, '--mode', mode];
+  if (model) args.push('--model', model);
+  args.push('--prompt', prompt);
+  if (count > 0) args.push('--count', String(count));
+  if (ratio) args.push('--ratio', ratio);
+  if (resolution) args.push('--resolution', resolution);
+  if (duration) args.push('--duration', String(duration));
+  args.push('--title', prompt.length > 200 ? `${prompt.slice(0, 197)}...` : prompt);
+  for (const ref of refs) args.push('--ref', `uri:${ref}`);
+  // --wait 的上限要略小于我们自己的看门狗，让 CLI 先返回「超时」而不是被硬杀。
+  args.push('--interval', '5s', '--timeout', `${Math.max(60, Math.round((MEDIA_VIDEO_TIMEOUT_MS - 20000) / 1000))}s`);
+  args.push('--run', '--wait', '--emit-accepted', '--non-interactive', '--yes', '--format', 'json');
+  if (MEDIA_CREDIT_CEILING > 0) args.push('--credit-ceiling', String(MEDIA_CREDIT_CEILING));
+  return args;
+}
+
+async function submitVideoJob(options) {
+  const prompt = typeof options.prompt === 'string' ? options.prompt.trim() : '';
+  if (!prompt) throw mediaError('prompt 不能为空', 400, 'invalid_request_error');
+  const duration = normalizeVideoDuration(options.duration);
+  const refs = normalizeFrameRefs(options.image, options.lastFrame);
+  let mode = typeof options.mode === 'string' ? options.mode.trim() : '';
+  if (mode && !VIDEO_MODES.has(mode)) {
+    throw mediaError(`mode 只支持 t2v / first_last_frame / m2v，收到 ${mode}`, 400, 'invalid_request_error');
+  }
+  if (!mode) mode = refs.length ? 'first_last_frame' : 't2v';
+  if (mode === 't2v' && refs.length) {
+    throw mediaError('t2v 不接受参考图；带首帧请用 first_last_frame，多模态请用 m2v。', 400, 'invalid_request_error');
+  }
+  if (mode === 'first_last_frame' && !refs.length) {
+    throw mediaError('first_last_frame 至少需要一个首帧 image。', 400, 'invalid_request_error');
+  }
+  const count = Number(options.count) > 0 ? Math.min(Math.floor(Number(options.count)), 4) : 1;
+  const model = options.model || MEDIA_VIDEO_MODEL;
+  const ratio = sizeToRatio(options.size || options.ratio);
+  const resolution = typeof options.resolution === 'string' ? options.resolution.trim().toUpperCase() : '';
+
+  const job = {
+    id: mediaJobId('vid'),
+    object: 'video',
+    kind: 'video',
+    status: 'queued',
+    progress: 0,
+    created: Date.now(),
+    prompt,
+    model: model || null,
+  };
+
+  if (options.dryRun === true) {
+    const projectId = MEDIA_PROJECT_ID || MEDIA_DRY_RUN_PROJECT;
+    const args = buildVideoArgs({
+      projectId, prompt, model, mode, ratio, resolution, duration, count, refs,
+    });
+    job.dry_run = true;
+    job.command = [findMediaCli() || 'dreamina-canvas', ...args];
+    job.validation = await probeMediaCommand(args);
+    job.note = '这条命令不会被真正执行，也不会消耗积分。去掉 dry_run 即可提交任务。';
+    MEDIA_JOBS.set(job.id, job);
+    return job;
+  }
+
+  await ensureMediaAuthorized();
+  return launchMediaJob(job, async (current) => {
+    current.project_id = await resolveMediaProjectId();
+    const args = buildVideoArgs({
+      projectId: current.project_id,
+      prompt,
+      model,
+      mode,
+      ratio,
+      resolution,
+      duration,
+      count,
+      refs,
+    });
+    const result = await runMediaCli(args, {
+      timeoutMs: MEDIA_VIDEO_TIMEOUT_MS,
+      onChild: (child) => { current.cancel = () => child.kill('SIGKILL'); },
+      // --emit-accepted 会在 stderr 打一行受理回执，里面有 node_id，
+      // 拿到它就能让调用方早点看到「已受理」，不必等整段视频跑完。
+      onStderr: (chunk) => {
+        const found = chunk.match(/node_[A-Za-z0-9_-]{4,}/g);
+        if (!found) return;
+        const merged = new Set([...(current.node_ids || []), ...found]);
+        current.node_ids = [...merged];
+        if (current.progress < 35) current.progress = 35;
+      },
+    });
+    if (result.timedOut) {
+      throw mediaError(`视频生成超时（${Math.round(MEDIA_VIDEO_TIMEOUT_MS / 1000)} 秒），任务已终止`, 504, 'media_timeout');
+    }
+    if (result.code === 10) {
+      throw mediaError('本次生成需要先批准积分，请在 DOUBAO_MEDIA_CREDIT_CEILING 里给出上限。', 402, 'credit_approval_required', {
+        cli_output: (result.stdout || result.stderr || '').slice(-800),
+      });
+    }
+    if (!result.ok) {
+      throw mediaError('即梦视频生成失败', 502, 'media_generate_failed', {
+        exit_code: result.code,
+        cli_error: (result.error && result.error.message) || null,
+        cli_output: (result.stdout || result.stderr || '').slice(-800),
+      });
+    }
+    current.progress = 80;
+    const nodeIds = collectIds(result.data, /^node_?ids?$/i);
+    const resourceIds = collectIds(result.data, /^resourceIds?$/i);
+    const collected = resourceIds.slice();
+    for (const nodeId of [...nodeIds, ...(current.node_ids || [])]) {
+      for (const id of await nodeResourceIds(nodeId, current.project_id)) {
+        if (!collected.includes(id)) collected.push(id);
+      }
+    }
+    if (!collected.length) {
+      throw mediaError('即梦返回成功但没有找到视频产物', 502, 'media_resource_missing', {
+        node_ids: current.node_ids || [],
+      });
+    }
+    const stamp = Date.now().toString(36);
+    const files = [];
+    for (const [index, resourceId] of collected.slice(0, count).entries()) {
+      files.push(await downloadMediaResource(resourceId, current.project_id, `vid_${stamp}_${index}`));
+    }
+    const data = files.map((file) => ({ url: mediaPublicUrl(file.name) }));
+    return {
+      data,
+      url: data[0] ? data[0].url : null,
+      files: files.map((file) => ({
+        name: file.name, mime: file.mime, bytes: file.bytes, url: mediaPublicUrl(file.name),
+      })),
+    };
+  });
+}
+
+// ---------- 音频：TTS（同步）与音乐（异步） --------------------------------
+function buildAudioArgs(options) {
+  const {
+    projectId, mode, prompt, model, voice, scenario, duration, refs,
+  } = options;
+  const args = ['node', 'create', 'audio', '--project-id', projectId, '--mode', mode, '--prompt', prompt];
+  if (model) args.push('--model', model);
+  if (mode === 'tts' && voice) args.push('--voice-id', voice);
+  // --scenario 必须和 --model 一起出现，单独给会被本地校验直接拒掉。
+  if (mode === 'tts' && scenario && model) args.push('--scenario', scenario);
+  if (mode === 'music' && duration) args.push('--duration', String(duration));
+  for (const ref of refs) args.push('--ref', `uri:${ref}`);
+  args.push('--title', prompt.length > 200 ? `${prompt.slice(0, 197)}...` : prompt);
+  args.push('--run', '--wait', '--timeout', `${Math.max(60, Math.round((MEDIA_AUDIO_TIMEOUT_MS - 20000) / 1000))}s`);
+  args.push('--non-interactive', '--yes', '--format', 'json');
+  if (MEDIA_CREDIT_CEILING > 0) args.push('--credit-ceiling', String(MEDIA_CREDIT_CEILING));
+  return args;
+}
+
+function audioFailure(result, label) {
+  if (result.timedOut) return mediaError(`${label}超时（${Math.round(MEDIA_AUDIO_TIMEOUT_MS / 1000)} 秒）`, 504, 'media_timeout');
+  if (result.code === 10) {
+    return mediaError('本次生成需要先批准积分，请在 DOUBAO_MEDIA_CREDIT_CEILING 里给出上限。', 402, 'credit_approval_required', {
+      cli_output: (result.stdout || result.stderr || '').slice(-800),
+    });
+  }
+  return mediaError(`即梦${label}失败`, 502, 'media_generate_failed', {
+    exit_code: result.code,
+    cli_error: (result.error && result.error.message) || null,
+    cli_output: (result.stdout || result.stderr || '').slice(-800),
+  });
+}
+
+async function synthesizeSpeech(options) {
+  const input = typeof options.input === 'string' ? options.input.trim() : '';
+  if (!input) throw mediaError('input 不能为空（要朗读的文本）', 400, 'invalid_request_error');
+  const voice = options.voice || MEDIA_TTS_VOICE;
+  if (voice && !/^\d+$/.test(String(voice).trim())) {
+    // CLI 的 voice-id 是 int64，不是名字。传 "xxx" 会得到一句很费解的
+    // "voice-id is not a canonical positive decimal int64"，这里提前说清楚。
+    throw mediaError(
+      `voice 需要是数字音色 ID（int64），收到 "${voice}"。用 GET /api/media/voices 查可用音色。`,
+      400,
+      'invalid_request_error',
+      { voices_url: `http://127.0.0.1:${PORT}/api/media/voices` },
+    );
+  }
+  if (!voice && options.dryRun !== true) {
+    throw mediaError(
+      '需要 voice 参数（音色 ID）：先 GET /api/media/voices 查可用音色，或设置 DOUBAO_TTS_VOICE。',
+      400,
+      'invalid_request_error',
+      { voices_url: `http://127.0.0.1:${PORT}/api/media/voices` },
+    );
+  }
+  const scenario = options.scenario === undefined ? MEDIA_TTS_SCENARIO : options.scenario;
+  const projectId = options.dryRun === true
+    ? (MEDIA_PROJECT_ID || MEDIA_DRY_RUN_PROJECT)
+    : await resolveMediaProjectId();
+  const ttsModel = options.model || MEDIA_TTS_MODEL;
+  const args = buildAudioArgs({
+    projectId,
+    mode: 'tts',
+    prompt: input,
+    model: ttsModel,
+    voice: voice || '1001',
+    scenario,
+    refs: [],
+  });
+  if (options.dryRun === true) {
+    return {
+      dry_run: true,
+      command: [findMediaCli() || 'dreamina-canvas', ...args],
+      validation: await probeMediaCommand(args),
+      note: '这条命令不会被真正执行，也不会消耗积分。去掉 dry_run 即可实际合成。',
+    };
+  }
+  const result = await enqueueFor('dreamina', () => runMediaCli(args, { timeoutMs: MEDIA_AUDIO_TIMEOUT_MS }), 'tts');
+  if (!result.ok) throw audioFailure(result, '语音合成');
+  const stamp = Date.now().toString(36);
+  const resourceIds = collectIds(result.data, /^resourceIds?$/i);
+  const nodeIds = collectIds(result.data, /^node_?ids?$/i);
+  const collected = resourceIds.slice();
+  for (const nodeId of nodeIds) {
+    for (const id of await nodeResourceIds(nodeId, projectId)) {
+      if (!collected.includes(id)) collected.push(id);
+    }
+  }
+  if (!collected.length) {
+    throw mediaError('语音合成返回成功但没有产物', 502, 'media_resource_missing', { node_ids: nodeIds });
+  }
+  const file = await downloadMediaResource(collected[0], projectId, `tts_${stamp}`);
+  return {
+    file: { name: file.name, mime: file.mime, bytes: file.bytes },
+    url: mediaPublicUrl(file.name),
+    buffer: fs.readFileSync(file.path),
+  };
+}
+
+async function submitMusicJob(options) {
+  const prompt = typeof options.prompt === 'string' ? options.prompt.trim() : '';
+  if (!prompt) throw mediaError('prompt 不能为空（音乐描述或歌词要求）', 400, 'invalid_request_error');
+  const model = options.model || MEDIA_MUSIC_MODEL;
+  if (!model) {
+    throw mediaError(
+      '音乐生成需要 model 参数：先 GET /api/media/models?type=audio 查可用模型，或设置 DOUBAO_MUSIC_MODEL。',
+      400,
+      'invalid_request_error',
+      { models_url: `http://127.0.0.1:${PORT}/api/media/models?type=audio` },
+    );
+  }
+  const duration = Number(options.duration) > 0 ? Number(options.duration) : 30;
+  const job = {
+    id: mediaJobId('mus'),
+    object: 'audio',
+    kind: 'music',
+    status: 'queued',
+    progress: 0,
+    created: Date.now(),
+    prompt,
+    model,
+  };
+  if (options.dryRun === true) {
+    const args = buildAudioArgs({
+      projectId: MEDIA_PROJECT_ID || MEDIA_DRY_RUN_PROJECT,
+      mode: 'music',
+      prompt,
+      model,
+      duration,
+      refs: [],
+    });
+    job.dry_run = true;
+    job.command = [findMediaCli() || 'dreamina-canvas', ...args];
+    job.validation = await probeMediaCommand(args);
+    job.note = '这条命令不会被真正执行，也不会消耗积分。去掉 dry_run 即可提交任务。';
+    MEDIA_JOBS.set(job.id, job);
+    return job;
+  }
+  await ensureMediaAuthorized();
+  return launchMediaJob(job, async (current) => {
+    current.project_id = await resolveMediaProjectId();
+    const args = buildAudioArgs({
+      projectId: current.project_id,
+      mode: 'music',
+      prompt,
+      model,
+      duration,
+      refs: [],
+    });
+    const result = await runMediaCli(args, {
+      timeoutMs: MEDIA_AUDIO_TIMEOUT_MS,
+      onChild: (child) => { current.cancel = () => child.kill('SIGKILL'); },
+    });
+    if (!result.ok) throw audioFailure(result, '音乐生成');
+    current.progress = 80;
+    const resourceIds = collectIds(result.data, /^resourceIds?$/i);
+    const nodeIds = collectIds(result.data, /^node_?ids?$/i);
+    const collected = resourceIds.slice();
+    for (const nodeId of nodeIds) {
+      for (const id of await nodeResourceIds(nodeId, current.project_id)) {
+        if (!collected.includes(id)) collected.push(id);
+      }
+    }
+    if (!collected.length) {
+      throw mediaError('音乐生成返回成功但没有产物', 502, 'media_resource_missing', { node_ids: nodeIds });
+    }
+    const stamp = Date.now().toString(36);
+    const files = [await downloadMediaResource(collected[0], current.project_id, `mus_${stamp}`)];
+    const data = files.map((file) => ({ url: mediaPublicUrl(file.name) }));
+    return {
+      data,
+      url: data[0] ? data[0].url : null,
+      files: files.map((file) => ({
+        name: file.name, mime: file.mime, bytes: file.bytes, url: mediaPublicUrl(file.name),
+      })),
+    };
+  });
+}
+
+// dry_run 会把命令真的交给 CLI 做本地校验，占位画布必须是合法 UUID。
+const MEDIA_DRY_RUN_PROJECT = '00000000-0000-0000-0000-000000000000';
+
 const MEDIA_MIME = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -980,6 +1476,22 @@ function serveMediaFile(req, res, file) {
   }
   res.writeHead(200, { ...headers, 'Content-Length': size });
   return fs.createReadStream(file).pipe(res);
+}
+
+// 把命令交给 CLI 自己跑一遍本地校验（--dry-run）：不联网、不写草稿、不报价。
+// 这样 dry_run 的返回不只是「我们拼的参数」，而是上游确实认可的参数。
+async function probeMediaCommand(args) {
+  const probe = await runMediaCli([...args, '--dry-run'], { timeoutMs: 45000 });
+  const data = probe.data || {};
+  return {
+    validated: Boolean(probe.ok),
+    plan: data.plan || null,
+    unverified: data.unverified || null,
+    cli_error: probe.ok
+      ? null
+      : ((probe.error && probe.error.message) || String(probe.stderr || '').trim().slice(-400) || null),
+    note: '本地校验通过不等于能生成：授权、画布、模型与积分仍会在真正提交时检查。',
+  };
 }
 
 function jsonLine(line) {
@@ -1942,9 +2454,32 @@ const server = http.createServer(async (req, res) => {
         image_model: MEDIA_IMAGE_MODEL,
         credit_ceiling: MEDIA_CREDIT_CEILING,
         timeout_ms: MEDIA_TIMEOUT_MS,
+        video: {
+          model: MEDIA_VIDEO_MODEL || null,
+          timeout_ms: MEDIA_VIDEO_TIMEOUT_MS,
+          modes: [...VIDEO_MODES],
+          durations: '5-30s（整数秒）',
+        },
+        audio: {
+          tts_model: MEDIA_TTS_MODEL || null,
+          tts_voice: MEDIA_TTS_VOICE || null,
+          tts_scenario: MEDIA_TTS_SCENARIO || null,
+          music_model: MEDIA_MUSIC_MODEL || null,
+          timeout_ms: MEDIA_AUDIO_TIMEOUT_MS,
+        },
+        jobs: {
+          active: [...MEDIA_JOBS.values()].filter((job) => job.status === 'queued' || job.status === 'running').length,
+          total: MEDIA_JOBS.size,
+        },
         routes: {
           generations: '/v1/images/generations',
           edits: '/v1/images/edits',
+          videos: '/v1/videos',
+          speech: '/v1/audio/speech',
+          music: '/v1/audio/music',
+          jobs: '/v1/jobs',
+          voices: '/api/media/voices',
+          models: '/api/media/models?type=video|audio',
           login: '/api/media/login',
         },
       };
@@ -1966,6 +2501,70 @@ const server = http.createServer(async (req, res) => {
         }
       }
       return sendJson(res, 200, payload);
+    }
+
+    // 音色清单：TTS 必须给 voice-id，这个接口让调用方知道合法取值。
+    if (url.pathname === '/api/media/voices' && req.method === 'GET') {
+      const auth = await mediaAuthState();
+      if (!auth.authorized) {
+        return sendJson(res, 401, {
+          error: {
+            message: '即梦账号未授权，音色清单需要授权后才能读取',
+            type: 'media_unauthorized',
+            login_url: `http://127.0.0.1:${PORT}/api/media/login`,
+          },
+        });
+      }
+      const cached = mediaListCacheGet('voices');
+      if (cached) return sendJson(res, 200, cached);
+      const result = await runMediaCli(['voice', 'ls', '--format', 'json'], { timeoutMs: 30000 });
+      if (!result.ok) {
+        return sendJson(res, 502, {
+          error: {
+            message: '读取音色清单失败',
+            type: 'media_cli_error',
+            cli_error: (result.error && result.error.message) || null,
+          },
+        });
+      }
+      return sendJson(res, 200, mediaListCacheSet('voices', { data: result.data || {} }));
+    }
+
+    // 模型目录：视频/音乐必须显式给 model，这里暴露可选项与各自限制。
+    if (url.pathname === '/api/media/models' && req.method === 'GET') {
+      const type = (url.searchParams.get('type') || '').toLowerCase();
+      if (type && !['image', 'video', 'audio'].includes(type)) {
+        return sendJson(res, 400, {
+          error: { message: 'type 只支持 image / video / audio', type: 'invalid_request_error' },
+        });
+      }
+      const auth = await mediaAuthState();
+      if (!auth.authorized) {
+        return sendJson(res, 401, {
+          error: {
+            message: '即梦账号未授权，模型清单需要授权后才能读取',
+            type: 'media_unauthorized',
+            login_url: `http://127.0.0.1:${PORT}/api/media/login`,
+          },
+        });
+      }
+      const cacheKey = `models:${type || 'all'}`;
+      const cached = mediaListCacheGet(cacheKey);
+      if (cached) return sendJson(res, 200, cached);
+      const args = ['model', 'ls'];
+      if (type) args.push('--type', type);
+      args.push('--format', 'json');
+      const result = await runMediaCli(args, { timeoutMs: 30000 });
+      if (!result.ok) {
+        return sendJson(res, 502, {
+          error: {
+            message: '读取模型清单失败',
+            type: 'media_cli_error',
+            cli_error: (result.error && result.error.message) || null,
+          },
+        });
+      }
+      return sendJson(res, 200, mediaListCacheSet(cacheKey, { type: type || 'all', data: result.data || {} }));
     }
 
     // 发起即梦授权：CLI 会返回一个设备码和授权链接，用户在浏览器确认后
@@ -2311,6 +2910,168 @@ const server = http.createServer(async (req, res) => {
           status: error.status || 500, ms: Date.now() - startedAt, error: error.message,
         });
         throw error;
+      }
+    }
+
+    // ---- 视频：异步任务。提交立刻返回 job id，产物用 GET /v1/videos/{id} 轮询。
+    if (url.pathname === '/v1/videos' && req.method === 'POST') {
+      const body = await readBody(req);
+      const startedAt = Date.now();
+      stats.requests += 1;
+      try {
+        const job = await submitVideoJob({
+          prompt: body.prompt,
+          model: body.model,
+          size: body.size,
+          ratio: body.ratio || body.aspect_ratio,
+          resolution: body.resolution,
+          duration: body.duration,
+          count: Number(body.n) > 0 ? Number(body.n) : 1,
+          mode: body.mode,
+          image: body.image || body.first_frame,
+          lastFrame: body.last_frame,
+          dryRun: body.dry_run === true || body.dryRun === true,
+        });
+        const status = job.dry_run ? 200 : 202;
+        recordRequest({
+          ts: startedAt, kind: 'video', label: String(body.prompt || '').slice(0, 80),
+          model: job.model, status, ms: Date.now() - startedAt,
+        });
+        return sendJson(res, status, publicMediaJob(job));
+      } catch (error) {
+        stats.errors += 1;
+        recordRequest({
+          ts: startedAt, kind: 'video', label: String(body.prompt || '').slice(0, 80),
+          status: error.status || 500, ms: Date.now() - startedAt, error: error.message,
+        });
+        throw error;
+      }
+    }
+
+    if (url.pathname === '/v1/videos' && req.method === 'GET') {
+      const jobs = [...MEDIA_JOBS.values()]
+        .filter((job) => job.kind === 'video')
+        .sort((a, b) => b.created - a.created)
+        .slice(0, 50)
+        .map(publicMediaJob);
+      return sendJson(res, 200, { object: 'list', data: jobs });
+    }
+
+    if (url.pathname.startsWith('/v1/videos/') && req.method === 'GET') {
+      const id = decodeURIComponent(url.pathname.slice('/v1/videos/'.length));
+      const job = MEDIA_JOBS.get(id);
+      if (!job || job.kind !== 'video') {
+        return sendJson(res, 404, { error: { message: `没有这个视频任务：${id}`, type: 'not_found' } });
+      }
+      return sendJson(res, 200, publicMediaJob(job));
+    }
+
+    if (url.pathname.startsWith('/v1/videos/') && req.method === 'DELETE') {
+      const id = decodeURIComponent(url.pathname.slice('/v1/videos/'.length));
+      const job = MEDIA_JOBS.get(id);
+      if (!job || job.kind !== 'video') {
+        return sendJson(res, 404, { error: { message: `没有这个视频任务：${id}`, type: 'not_found' } });
+      }
+      const canceled = cancelMediaJob(job);
+      return sendJson(res, 200, {
+        id: job.id,
+        canceled,
+        status: job.status,
+        note: canceled ? '已终止子进程；队列中还没开始的任务会直接跳过。' : '任务已结束，无需取消。',
+      });
+    }
+
+    // ---- 语音合成：同步返回音频字节（OpenAI /v1/audio/speech 的形态）----
+    if (url.pathname === '/v1/audio/speech' && req.method === 'POST') {
+      const body = await readBody(req);
+      const startedAt = Date.now();
+      stats.requests += 1;
+      try {
+        const result = await synthesizeSpeech({
+          input: body.input !== undefined ? body.input : body.text,
+          voice: body.voice,
+          model: body.model,
+          scenario: body.scenario,
+          dryRun: body.dry_run === true || body.dryRun === true,
+        });
+        if (result.dry_run) {
+          recordRequest({ ts: startedAt, kind: 'tts', label: 'dry-run', status: 200, ms: Date.now() - startedAt });
+          return sendJson(res, 200, result);
+        }
+        recordRequest({
+          ts: startedAt, kind: 'tts', label: String(body.input || '').slice(0, 60),
+          model: body.model, status: 200, ms: Date.now() - startedAt,
+        });
+        // OpenAI 默认回二进制；要 JSON（含可分享 URL）就传 response_format: "json"。
+        if (body.response_format === 'json' || body.response_format === 'url') {
+          return sendJson(res, 200, {
+            created: Math.floor(Date.now() / 1000),
+            url: result.url,
+            file: result.file,
+          });
+        }
+        res.writeHead(200, {
+          'Content-Type': result.file.mime || 'audio/mpeg',
+          'Content-Length': result.buffer.length,
+          'Cache-Control': 'no-store',
+          'X-Media-Url': result.url,
+        });
+        return res.end(result.buffer);
+      } catch (error) {
+        stats.errors += 1;
+        recordRequest({
+          ts: startedAt, kind: 'tts', label: String(body.input || '').slice(0, 60),
+          status: error.status || 500, ms: Date.now() - startedAt, error: error.message,
+        });
+        throw error;
+      }
+    }
+
+    // ---- 音乐生成：同样是异步任务 ----
+    if (url.pathname === '/v1/audio/music' && req.method === 'POST') {
+      const body = await readBody(req);
+      const startedAt = Date.now();
+      stats.requests += 1;
+      try {
+        const job = await submitMusicJob({
+          prompt: body.prompt,
+          model: body.model,
+          duration: body.duration,
+          dryRun: body.dry_run === true || body.dryRun === true,
+        });
+        const status = job.dry_run ? 200 : 202;
+        recordRequest({
+          ts: startedAt, kind: 'music', label: String(body.prompt || '').slice(0, 80),
+          model: job.model, status, ms: Date.now() - startedAt,
+        });
+        return sendJson(res, status, publicMediaJob(job));
+      } catch (error) {
+        stats.errors += 1;
+        recordRequest({
+          ts: startedAt, kind: 'music', label: String(body.prompt || '').slice(0, 80),
+          status: error.status || 500, ms: Date.now() - startedAt, error: error.message,
+        });
+        throw error;
+      }
+    }
+
+    // ---- 通用任务查询：视频和音乐共用一套 id 空间 ----
+    if (url.pathname === '/v1/jobs' && req.method === 'GET') {
+      const jobs = [...MEDIA_JOBS.values()]
+        .sort((a, b) => b.created - a.created)
+        .slice(0, 50)
+        .map(publicMediaJob);
+      return sendJson(res, 200, { object: 'list', data: jobs });
+    }
+
+    if (/^\/v1\/jobs\/[^/]+$/.test(url.pathname)) {
+      const id = decodeURIComponent(url.pathname.slice('/v1/jobs/'.length));
+      const job = MEDIA_JOBS.get(id);
+      if (!job) return sendJson(res, 404, { error: { message: `没有这个任务：${id}`, type: 'not_found' } });
+      if (req.method === 'GET') return sendJson(res, 200, publicMediaJob(job));
+      if (req.method === 'DELETE') {
+        const canceled = cancelMediaJob(job);
+        return sendJson(res, 200, { id: job.id, canceled, status: job.status });
       }
     }
 
