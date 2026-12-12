@@ -1293,6 +1293,9 @@
     grid.innerHTML = list.map((m) => {
       const efforts = Array.isArray(m.efforts) ? m.efforts : [];
       const chips = efforts.slice(0, 4).map((e) => '<span class="tag">' + escapeHtml(String(e)) + '</span>').join('');
+      // 数字 id（9 / 4）带别名，卡片上直接标出可读写法。
+      const aliases = Array.isArray(m.aliases) ? m.aliases : [];
+      const aliasChips = aliases.map((a) => '<span class="tag ok">' + escapeHtml(String(a)) + '</span>').join('');
       // 媒体模型是网关注册的能力入口，不能拿去跑对话，按钮换成「端点」提示。
       const media = Boolean(m.capability);
       const foot = media
@@ -1305,6 +1308,7 @@
         (m.is_default ? '<span class="tag ok">默认</span>' : '') + '</div>' +
         '<div class="m-id">' + escapeHtml(m.id) + '</div>' +
         (chips ? '<div class="chips">' + chips + '</div>' : '') +
+        (aliasChips ? '<div class="chips">' + aliasChips + '</div>' : '') +
         '<div class="m-foot">' + foot + '</div>' +
         '</div>';
     }).join('');

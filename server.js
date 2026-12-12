@@ -552,6 +552,28 @@ function routeModel(rawModel) {
   return { provider: defaultProvider(), model: raw };
 }
 
+// CLI 的模型清单里有两条纯数字 id（9 = Auto、4 = Doubao 2.1 Turbo），
+// 对人几乎不可读。网关给一层别名：只在收到请求时翻译成上游 id，
+// /v1/models 里仍保留原始条目（另附 aliases 字段），--model 透传的永远是上游 id。
+const CHAT_MODEL_ALIASES = {
+  'doubao-auto': '9',
+  'doubao-2-1-turbo': '4',
+  'doubao-turbo': '4',
+};
+// 反查表：上游 id → 它的所有别名，用于 /v1/models 回填。
+const CHAT_MODEL_ALIAS_REVERSE = Object.entries(CHAT_MODEL_ALIASES)
+  .reduce((acc, [alias, id]) => {
+    acc[id] = acc[id] || [];
+    acc[id].push(alias);
+    return acc;
+  }, {});
+
+function chatModelAlias(raw) {
+  const id = typeof raw === 'string' ? raw.trim() : '';
+  if (!id) return id;
+  return CHAT_MODEL_ALIASES[id.toLowerCase()] || id;
+}
+
 // 控制台「上游」页用的状态快照。
 function providerStatus() {
   const primary = defaultProvider().id;
@@ -2828,12 +2850,19 @@ async function handleCompletion(req, res, body) {
     );
   }
   const provider = routed.provider;
-  const model = routed.model;
+  // 别名翻译：doubao-auto → 9、doubao-2-1-turbo → 4。
+  // 真正传给 --model 的必须是上游 id，别名只活在网关这一层。
+  const model = chatModelAlias(routed.model);
   const sessionField = `${provider.id}_session_id`;
   const effort = body.doubao_effort || DEFAULT_EFFORT;
   const rawSession = body[sessionField] || body.doubao_session_id || req.headers['x-doubao-session-id'] || '';
   const sessionId = typeof rawSession === 'string' ? rawSession : '';
-  const modelLabel = model || provider.ownedBy;
+  // 响应回填调用方写的名字（doubao-auto），而不是被翻译后的 9，
+  // 这样客户端日志里看到的就是它自己填的那个模型。
+  const requestedLabel = (typeof body.model === 'string' && body.model.trim() && body.model !== 'auto')
+    ? body.model.trim()
+    : '';
+  const modelLabel = requestedLabel || model || provider.ownedBy;
 
   if (body.stream === true) {
     res.writeHead(200, baseHeaders({
@@ -2927,7 +2956,7 @@ async function handleCompletion(req, res, body) {
     id: completionId(),
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
-    model: model || frame.model || provider.ownedBy,
+    model: modelLabel,
     choices: [{ index: 0, message, finish_reason: 'stop' }],
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
@@ -2982,10 +3011,14 @@ async function handleModels(req, res, forceRefresh = false, provider = defaultPr
   // 对话模型仍走 CLI 枚举 + 缓存，媒体模型是静态注册表，两者拼在一个 list 里。
   const withMediaModels = (payload) => {
     if (!provider || provider.id !== 'doubao') return payload;
-    const data = Array.isArray(payload.data) ? payload.data : [];
-    const seen = new Set(data.map((item) => item && item.id).filter(Boolean));
+    // 对话模型补 aliases（9 → doubao-auto 之类），让客户端知道可读写法。
+    const base = (Array.isArray(payload.data) ? payload.data : []).map((item) => {
+      const aliases = item && CHAT_MODEL_ALIAS_REVERSE[item.id];
+      return aliases ? { ...item, aliases } : item;
+    });
+    const seen = new Set(base.map((item) => item && item.id).filter(Boolean));
     const extra = mediaModelEntries().filter((item) => !seen.has(item.id));
-    return extra.length ? { ...payload, data: [...data, ...extra] } : payload;
+    return extra.length ? { ...payload, data: [...base, ...extra] } : { ...payload, data: base };
   };
   const cached = modelCache.get(provider.id);
   const fresh = Boolean(cached && cached.data && Date.now() - cached.at < MODEL_CACHE_MS);

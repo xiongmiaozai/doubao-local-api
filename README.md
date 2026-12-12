@@ -515,11 +515,31 @@ curl http://127.0.0.1:8787/v1/models
 每条会带 `capability` / `modality` / `endpoint` 三个额外字段，便于客户端区分。行为约定：
 
 - `model` 传媒体模型 → 对应端点正常工作，响应里 `model` 回填成该 ID；
-- `model` 传**跨能力**的媒体模型（例如图片端点传 `doubao-video`）→ `400 model_capability_mismatch`，并给出正确端点；
+- `model` 传**跨能力**的媒体模型（例如图片端点传 `doubao-video`）→ `400 model_capability_mismatch`，并给出正确端点与该端点接受的模型清单 `expected_models`；
 - 把媒体模型发给 `/v1/chat/completions` → `400 model_not_chat`，`hint` 指向应使用的端点；
 - `seedream_5.5` 这类底层模型名按图片能力处理（豆包通道仍由 `image_gen` 决定实际模型）。
 
 ID 可用 `DOUBAO_IMAGE_MODEL_ID` / `DOUBAO_IMAGE_EDIT_MODEL_ID` / `DOUBAO_VIDEO_MODEL_ID` / `DOUBAO_TTS_MODEL_ID` / `DOUBAO_MUSIC_MODEL_ID` 改名。`GET /api/media/models?type=image|video|audio` 在豆包通道直接返回这份注册表，不需要即梦授权。
+
+#### 数字 id 的别名
+
+CLI 返回的对话模型里有两条 `id` 是纯数字，直接写很难读。网关给它们加了一层**别名**（条目上带 `aliases` 字段）：
+
+| 上游 id | 名称 | 别名 |
+|---|---|---|
+| `9` | Auto（默认自动选路） | `doubao-auto` |
+| `4` | Doubao 2.1 Turbo | `doubao-2-1-turbo`、`doubao-turbo` |
+
+别名只活在网关层：收到别名时翻译成上游 id 再交给 CLI，真正透传的永远是 `9` / `4`。响应里的 `model` 会回填**调用方写的那个名字**，方便对照日志：
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"doubao-auto","messages":[{"role":"user","content":"只回复：收到"}]}'
+# -> {"model":"doubao-auto", ...}
+```
+
+别名不额外占用列表条目，也不影响用原始数字 id（`9` / `4` 照常可用）。
 
 ### `POST /v1/chat/completions`
 
