@@ -128,7 +128,10 @@ exe 未做代码签名，首次运行可能被 SmartScreen/杀软拦一下，选
 | `DOUBAO_MAX_PROMPT_CHARS` | `262144` | 提示词字符上限。CLI 按 UTF-16 码元计数，超限会在本地 13ms 内返回 `message_too_long`，网关提前拦成 413 |
 | `DREAMINA_CANVAS_BIN` | 自动探测 | 即梦 CLI 路径。默认从 `%LOCALAPPDATA%\Doubao\User Data\Default\connector_runtime\artifacts` 和 `PATH` 里找 |
 | `DOUBAO_MEDIA_PROJECT` | 空 | 指定即梦画布 ID；为空时用 `canvas current` 返回的当前画布 |
-| `DOUBAO_IMAGE_MODEL` | `seedream_5.5` | 图片生成默认模型，可被请求体 `model` 覆盖 |
+| `DOUBAO_IMAGE_PROVIDER` | `doubao` | 图片上游：`doubao`（CLI 内置 image_gen）或 `dreamina`（即梦 CLI）。请求体 `provider` 可单次覆盖 |
+| `DOUBAO_IMAGE_TIMEOUT_MS` | `300000` | 豆包出图超时。实测单张 38–60 秒，`n=2` 约 58 秒；给足余量但必须有上限，否则卡住的出图会占死队列 |
+| `DOUBAO_IMAGE_MAX_BYTES` | `41943040` | 单张图片下载体积上限（40 MiB），超过返回 413 `media_too_large` |
+| `DOUBAO_IMAGE_MODEL` | `seedream_5.5` | 仅即梦通道使用的图片模型，可被请求体 `model` 覆盖 |
 | `DOUBAO_MEDIA_CREDIT_CEILING` | `30` | 单次生成的积分上限（`--credit-ceiling`）；报价超过它会在扣分前停止。设为 0 表示不设限 |
 | `DOUBAO_MEDIA_TIMEOUT_MS` | `180000` | 单张图片生成的总超时，与对话超时策略分开，避免长任务卡死队列 |
 | `DOUBAO_VIDEO_MODEL` | 空（CLI 默认） | 视频默认模型；留空时由 CLI 按 `model ls --type video` 自行决定 |
@@ -269,12 +272,21 @@ PROVIDERS[myProvider.id] = myProvider;
 2. **会话不通用**：豆包有 `--resume`，各家会话语义不同。当前策略是把整段 messages 压成一段文本重发（`messagesToPrompt`），最可移植但 token 消耗更高。
 3. **打包不含 CLI**：CLI 是外部依赖，exe 只是壳，目标机需要先装好对应 CLI 并登录。
 
-## 媒体生成：图片 / 视频 / 音频（走即梦 CLI）
+## 媒体生成：图片 / 视频 / 音频
 
-豆包 CLI 的 `image_gen` / `video_generation` / `text_to_audio_plus` 是 agent 内置工具，
-产物是 RichMediaCard 和短链，网关拿不到结构化结果。所以媒体能力单独走即梦官方 CLI
-（`dreamina-canvas`，随豆包桌面端下发到 `connector_runtime`）：它支持
-`--non-interactive --format json`，能把「提交 → 等待 → 下载」串成一条可编程链路。
+图片默认走**豆包 CLI 内置的 `image_gen`**（`DOUBAO_IMAGE_PROVIDER=doubao`）：
+
+CLI 的 `-p` 非交互跑完 image_gen 后，助手正文里会带一条 `aka.doubaocdn.com` 短链，
+GET 该短链会 302 到签名 CDN 地址（有效期数月）。网关的做法是：用输出契约
+（`IMAGE: <url>`）让模型把链接吐成固定格式 → 正则兜底提取 → 解析短链 → 下载转存到
+`MEDIA_DIR` → 按 `/media/<文件名>` 提供。这样调用方拿到的始终是自己域名下的稳定地址，
+不受 CDN 短链过期影响。
+
+实测：单张 38–60 秒，`n=2` 约 58 秒（两张都拿到），返回 1536×1536 PNG。
+
+视频与音频仍走即梦官方 CLI（`dreamina-canvas`，随豆包桌面端下发到 `connector_runtime`）：
+它支持 `--non-interactive --format json`，能把「提交 → 等待 → 下载」串成一条可编程链路。
+图片也可以显式切回即梦：请求体传 `provider:"dreamina"`，或设 `DOUBAO_IMAGE_PROVIDER=dreamina`。
 
 | 能力 | 接口 | 形态 |
 |---|---|---|
@@ -296,21 +308,29 @@ curl http://127.0.0.1:8787/v1/images/generations \
 ```json
 {
   "created": 1765530000,
-  "data": [{ "url": "http://127.0.0.1:8787/media/img_xxx.png" }],
-  "model": "seedream_5.5",
-  "project_id": "…",
-  "files": [{ "name": "img_xxx.png", "mime": "image/png", "bytes": 1834210 }]
+  "data": [{ "url": "http://127.0.0.1:8787/media/img_1765530_1.png", "revised_prompt": "…" }],
+  "model": "doubao-image_gen",
+  "provider": "doubao",
+  "requested": 1,
+  "returned": 1,
+  "elapsed_ms": 38925,
+  "files": [{ "name": "img_1765530_1.png", "mime": "image/png", "bytes": 3456136 }]
 }
 ```
 
 | 字段 | 说明 |
 |---|---|
-| `prompt` | 必填，原样传给即梦 |
-| `model` | 可覆盖 `DOUBAO_IMAGE_MODEL`（默认 `seedream_5.5`） |
-| `size` | 支持像素写法 `1024x1024` / `1792x1024`，也支持直接写比例 `1:1` / `16:9`。像素会按最接近的比例映射，并换算分辨率档位（≥1536 长边为 2K） |
-| `n` | 生成数量，受模型自身上限约束 |
-| `response_format` | `url`（默认）或 `b64_json` |
-| `dry_run` | 设为 `true` 时只校验并返回命令，不连接服务端、不扣积分 |
+| `prompt` | 必填，原样放进出图提示词 |
+| `provider` | `doubao`（默认，CLI 内置 image_gen）或 `dreamina`（即梦 CLI） |
+| `model` | 仅即梦通道使用；豆包通道忽略（`--model` 是对话模型，传进去会被 CLI 拒绝） |
+| `size` | 写成 `1024x1024` 这类像素尺寸，直接进提示词做构图约束。实测返回 1536×1536 |
+| `n` | 1–4，超过会截断到 4；实际能拿到几张由上游决定，看 `returned` |
+| `response_format` | `url`（默认，指向 `/media/`）或 `b64_json` |
+| `dry_run` | `true` 时只返回拼好的提示词，不调用模型、不消耗额度 |
+| `elapsed_ms` | 本次真实耗时，便于调用方设超时 |
+
+注意 `n > 1` 在豆包通道是**一次请求里要求出多张**，比逐张调用省时间但不保证每张都存在；
+返回数量以 `returned` 为准。
 
 ### `POST /v1/images/edits`
 
@@ -425,7 +445,10 @@ curl http://127.0.0.1:8787/v1/jobs/mus_xxxxxx
 `unverified` 是诚实清单：这些项要到真正提交时才会被检查（授权、画布、模型是否存在、
 积分够不够）。
 
-### 首次使用：授权与画布
+### 首次使用：授权与画布（只有即梦通道需要）
+
+走默认的豆包通道时**不需要授权、不需要画布**，只要 CLI 已登录（`GET /api/cli-status` 显示
+「登录成功」）。下面这套只在把图片切到 `provider:"dreamina"`，或要跑视频/音频时才需要。
 
 ```bash
 # 1. 发起授权，拿到链接后在浏览器确认（授权态由即梦 CLI 自己持久化）

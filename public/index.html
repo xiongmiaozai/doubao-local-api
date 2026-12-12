@@ -697,7 +697,7 @@
               </select>
               <button class="btn primary" id="mediaGenerate"><svg class="ic sm"><use href="#i-send"/></svg>生成</button>
             </div>
-            <div class="hint mt-12" id="mediaHint">底层是即梦 CLI：提交 → 等待 → 下载，产物落在本地后按 /media/ 提供。生成前可先用 dry_run 核对命令。</div>
+            <div class="hint mt-12" id="mediaHint">默认走豆包 CLI 的 image_gen：提交 → 等待 → 抓 CDN 链接 → 下载转存，产物按 /media/ 提供。单张约 40–60 秒；想先核对提示词可用 dry_run。</div>
             <div class="media-result" id="mediaResult"></div>
           </div>
         </section>
@@ -1380,27 +1380,39 @@
       box.innerHTML = '<div class="empty" style="padding:16px 0">无法读取媒体上游状态</div>';
       return;
     }
+    const image = m.image || {};
+    const provider = image.provider === 'dreamina' ? 'dreamina' : 'doubao';
+    const useDreamina = provider === 'dreamina';
     const authorized = Boolean(m.authorized);
-    $('mediaSub').textContent = m.available ? ('即梦 ' + (m.version || '?')) : '未安装';
-    $('navMediaCount').textContent = !m.available ? '—' : (authorized ? '就绪' : '待授权');
-    const pill = m.available
-      ? (authorized
-        ? '<span class="pill ok"><span class="dot"></span>已授权</span>'
-        : '<span class="pill warn"><span class="dot"></span>待授权</span>')
-      : '<span class="pill err"><span class="dot"></span>未找到 CLI</span>';
+    const imageReady = useDreamina ? (m.available && authorized) : true;
+    // 授权/建画布只是即梦通道的前置条件，走豆包原生时藏起来，避免误导。
+    const loginBtn = $('mediaLogin');
+    const projectBtn = $('mediaProject');
+    if (loginBtn) loginBtn.classList.toggle('hidden', !useDreamina);
+    if (projectBtn) projectBtn.classList.toggle('hidden', !useDreamina);
+
+    $('mediaSub').textContent = useDreamina ? ('即梦 ' + (m.version || '?')) : '豆包原生';
+    $('navMediaCount').textContent = imageReady ? '就绪' : (useDreamina ? '待授权' : '—');
+    const pill = imageReady
+      ? '<span class="pill ok"><span class="dot"></span>' + (useDreamina ? '已授权' : '豆包 image_gen 就绪') + '</span>'
+      : (useDreamina && !m.available
+        ? '<span class="pill err"><span class="dot"></span>未找到即梦 CLI</span>'
+        : '<span class="pill warn"><span class="dot"></span>待授权</span>');
     box.innerHTML = pill +
-      '<div class="kv">图片模型 <b>' + escapeHtml(m.image_model || '—') + '</b></div>' +
+      '<div class="kv">图片上游 <b>' + (useDreamina ? '即梦（dreamina-canvas）' : '豆包 CLI · image_gen') + '</b></div>' +
+      '<div class="kv">图片模型 <b>' + escapeHtml(useDreamina ? (m.image_model || '—') : 'CLI 内置') + '</b></div>' +
+      '<div class="kv">图片超时 <b>' + Math.round((image.timeout_ms || m.timeout_ms || 0) / 1000) + 's</b></div>' +
       '<div class="kv">视频模型 <b>' + escapeHtml((m.video && m.video.model) || 'CLI 默认') + '</b></div>' +
       '<div class="kv">语音音色 <b>' + escapeHtml((m.audio && m.audio.tts_voice) || '请求时指定') + '</b></div>' +
-      '<div class="kv">积分上限 <b>' + (m.credit_ceiling > 0 ? m.credit_ceiling : '不限') + '</b></div>' +
-      '<div class="kv">超时 <b>' + Math.round((m.timeout_ms || 0) / 1000) + 's / 视频 ' +
-        Math.round(((m.video && m.video.timeout_ms) || 0) / 1000) + 's</b></div>' +
       '<div class="kv">任务 <b>' + ((m.jobs && m.jobs.active) || 0) + ' 运行中 / ' +
         ((m.jobs && m.jobs.total) || 0) + ' 总计</b></div>' +
-      '<div class="kv">画布 <b>' + escapeHtml(m.project_id || '未选择') + '</b></div>' +
-      (m.bin ? '<div class="kv"><code>' + escapeHtml(m.bin) + '</code></div>' : '') +
-      (m.auth_error ? '<div class="kv" style="color:var(--warn)">' + escapeHtml(m.auth_error) + '</div>' : '') +
-      (m.project_error ? '<div class="kv" style="color:var(--warn)">' + escapeHtml(m.project_error) + '</div>' : '');
+      (useDreamina
+        ? '<div class="kv">积分上限 <b>' + (m.credit_ceiling > 0 ? m.credit_ceiling : '不限') + '</b></div>' +
+          '<div class="kv">画布 <b>' + escapeHtml(m.project_id || '未选择') + '</b></div>' +
+          (m.bin ? '<div class="kv"><code>' + escapeHtml(m.bin) + '</code></div>' : '') +
+          (m.auth_error ? '<div class="kv" style="color:var(--warn)">' + escapeHtml(m.auth_error) + '</div>' : '') +
+          (m.project_error ? '<div class="kv" style="color:var(--warn)">' + escapeHtml(m.project_error) + '</div>' : '')
+        : '<div class="kv hint">图片走豆包 CLI 的 image_gen，产物是 CDN 链接，网关下载后转存到本地 /media/</div>');
   }
 
   function renderMediaResult(data) {
@@ -1452,10 +1464,13 @@
     if (state.mediaBusy) return;
     const prompt = $('mediaPrompt').value.trim();
     if (!prompt) { toast('先写一句画面描述', 'err'); return; }
-    if (state.media && !state.media.authorized) { toast('还没授权，点上方「授权」', 'err'); return; }
+    if (state.media && state.media.image && state.media.image.provider === 'dreamina' && !state.media.authorized) {
+      toast('即梦通道还没授权，点上方「授权」', 'err');
+      return;
+    }
     state.mediaBusy = true;
     $('mediaGenerate').disabled = true;
-    $('mediaHint').textContent = '生成中…（提交 → 等待 → 下载）';
+    $('mediaHint').textContent = '生成中…（豆包出图约 40–60 秒，图片会自动下载到本地）';
     try {
       const data = await api('/v1/images/generations', {
         method: 'POST',

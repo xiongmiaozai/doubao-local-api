@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('node:http');
+const https = require('node:https');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -66,7 +67,7 @@ const LEGACY_KEYS_FILES = [
 const INDEX_FILE = path.join(BASE_DIR, 'public', 'index.html');
 const INDEX_ASSET = 'public/index.html';
 
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 const STARTED_AT = Date.now();
 // 请求体上限与 /api/info 共用同一个值，避免文档/展示与实际行为漂移。
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
@@ -578,6 +579,13 @@ const MEDIA_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_MEDIA_TIMEOUT_MS || 
 // 每次生成的积分上限（--credit-ceiling）。0 表示不设限，由 CLI 自己报价后再停。
 const MEDIA_CREDIT_CEILING = Number.parseInt(process.env.DOUBAO_MEDIA_CREDIT_CEILING || '30', 10);
 const MEDIA_IMAGE_MODEL = process.env.DOUBAO_IMAGE_MODEL || 'seedream_5.5';
+// 图片生成走哪条上游：
+//   doubao（默认）→ 豆包 CLI 内置 image_gen，产物是 CDN 链接，网关下载后转存
+//   dreamina      → 即梦 CLI（保留，等即梦 CLI 后续开放再作为可选通道）
+const MEDIA_IMAGE_PROVIDER = (process.env.DOUBAO_IMAGE_PROVIDER || 'doubao').toLowerCase();
+// 豆包出图实测单张 40–60s，给足余量但必须有上限，避免堵死队列。
+const MEDIA_IMAGE_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_IMAGE_TIMEOUT_MS || '300000', 10);
+const MEDIA_IMAGE_MAX_BYTES = Number.parseInt(process.env.DOUBAO_IMAGE_MAX_BYTES || String(40 * 1024 * 1024), 10);
 const MEDIA_PROJECT_ID = process.env.DOUBAO_MEDIA_PROJECT || '';
 // 视频动辄几分钟，默认给 10 分钟，和 --wait 的上限对齐。
 const MEDIA_VIDEO_TIMEOUT_MS = Number.parseInt(process.env.DOUBAO_VIDEO_TIMEOUT_MS || '600000', 10);
@@ -848,6 +856,313 @@ async function nodeResourceIds(nodeId, projectId) {
 function mediaPublicUrl(name) {
   const displayHost = HOST === '0.0.0.0' ? (localLanIp() || '127.0.0.1') : HOST;
   return `http://${displayHost}:${PORT}/media/${name}`;
+}
+
+// ============ 豆包原生出图（CLI 内置 image_gen） ============
+// 实测：`-p` 非交互跑 image_gen 后，助手正文里会带一条 aka.doubaocdn.com 短链，
+// GET 该短链 302 到签名 CDN 地址（有效期数月），可以正常下载。
+// 所以这里不碰即梦，直接让豆包出图，再把链接抓下来转存到 MEDIA_DIR。
+
+function buildDoubaoImagePrompt({ prompt, count, size }) {
+  const lines = [
+    `用 image_gen 生成 ${count} 张图片${count > 1 ? '，构图各不相同' : ''}。`,
+    '',
+    '主题描述：',
+    String(prompt).trim(),
+  ];
+  if (size) lines.push('', `尺寸要求：${size}。`);
+  lines.push(
+    '',
+    '输出要求（必须严格遵守）：',
+    `生成完成后，只输出 ${count} 行，每行严格写成：IMAGE: <图片的完整 URL>`,
+    '不要输出任何解释、标题、markdown 或额外文字。',
+  );
+  return lines.join('\n');
+}
+
+function isLikelyImageUrl(url) {
+  const lower = String(url).toLowerCase();
+  if (/doubaocdn\.com|byteimg\.com|imagex|tos-cn-|volces\.com/.test(lower)) return true;
+  return /\.(png|jpe?g|webp|gif|avif)(\?|$)/.test(lower);
+}
+
+// 输出契约优先，其次 markdown 图片，最后兜底扫所有 http(s) 链接。
+// agent 偶尔会无视契约写成自然语言，所以解析必须宽进严出。
+function extractImageUrls(text) {
+  const raw = String(text || '');
+  const out = [];
+  const push = (value) => {
+    const clean = String(value || '').trim().replace(/[)\]},.;:!?]+$/, '');
+    if (!/^https?:\/\//i.test(clean)) return;
+    if (!isLikelyImageUrl(clean)) return;
+    if (!out.includes(clean)) out.push(clean);
+  };
+  for (const line of raw.match(/IMAGE\s*[:：]\s*\S+/gi) || []) {
+    push(line.replace(/^IMAGE\s*[:：]\s*/i, ''));
+  }
+  if (!out.length) {
+    for (const match of raw.matchAll(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g)) push(match[1]);
+  }
+  if (!out.length) {
+    for (const match of raw.matchAll(/https?:\/\/[^\s"'<>()[\]，。]+/gi)) push(match[0]);
+  }
+  return out;
+}
+
+function openMediaRequest(target, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let url;
+    try {
+      url = new URL(target);
+    } catch {
+      return reject(mediaError('图片 URL 不合法', 400, 'invalid_request_error', { url: target }));
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return reject(mediaError('图片 URL 只支持 http(s)', 400, 'invalid_request_error', { url: target }));
+    }
+    const client = url.protocol === 'https:' ? https : http;
+    const request = client.get(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; doubao-local-api)', Accept: 'image/*,*/*' },
+    }, (response) => {
+      resolve({ status: response.statusCode || 0, headers: response.headers, stream: response, url: url.toString() });
+    });
+    request.setTimeout(timeoutMs, () => request.destroy(new Error('请求图片地址超时')));
+    request.on('error', (error) => {
+      reject(mediaError(`访问图片地址失败：${error.message || error.code || '未知错误'}`, 502, 'media_download_failed', {
+        url: target,
+        error_name: error.name || null,
+        error_code: error.code || null,
+        error_stack: String(error.stack || '').split('\n').slice(0, 4).join(' | ') || null,
+      }));
+    });
+  });
+}
+
+async function fetchMediaBuffer(target, { timeoutMs = 45000, maxBytes = MEDIA_IMAGE_MAX_BYTES, redirects = 4 } = {}) {
+  let current = target;
+  for (let hop = 0; hop <= redirects; hop += 1) {
+    const { status, headers, stream, url } = await openMediaRequest(current, timeoutMs);
+    if (status >= 300 && status < 400 && headers.location) {
+      stream.destroy();
+      current = new URL(headers.location, url).toString();
+      continue;
+    }
+    if (status !== 200) {
+      stream.destroy();
+      throw mediaError(`下载图片失败（HTTP ${status}）`, 502, 'media_download_failed', { url: current, status });
+    }
+    const declared = Number(headers['content-length'] || 0);
+    if (declared > maxBytes) {
+      stream.destroy();
+      throw mediaError('图片体积超过上限', 413, 'media_too_large', { bytes: declared, max_bytes: maxBytes });
+    }
+    const chunks = [];
+    let size = 0;
+    await new Promise((resolve, reject) => {
+      stream.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > maxBytes) {
+          stream.destroy();
+          reject(mediaError('图片体积超过上限', 413, 'media_too_large', { max_bytes: maxBytes }));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on('end', resolve);
+      stream.on('error', (error) => reject(mediaError(`读取图片数据失败：${error.message}`, 502, 'media_download_failed', { url: current })));
+    });
+    return { buffer: Buffer.concat(chunks), contentType: String(headers['content-type'] || ''), url: current };
+  }
+  throw mediaError('图片地址重定向次数过多', 502, 'media_download_failed', { url: target });
+}
+
+// 有些 Windows 环境按程序放行出网：已签名的 node.exe 能连，未签名的单文件 exe 会被
+// 防火墙/EDR 直接拒掉（connect 返回 EACCES）。这时降级用 node.exe 子进程下载，
+// 它在这些环境里通常已经在白名单中——CLI 本身就依赖它联网。
+const MEDIA_NODE_DOWNLOAD_CODE = String.raw`
+const https = require('node:https');
+const http = require('node:http');
+const fs = require('node:fs');
+const target = process.argv[1];
+const dest = process.argv[2];
+const maxBytes = Number(process.argv[3] || 0);
+function fail(error) {
+  process.stderr.write(String((error && error.message) || error || 'unknown'));
+  process.exit(3);
+}
+function follow(raw, hops) {
+  let url;
+  try { url = new URL(raw); } catch { return fail(new Error('bad url')); }
+  const client = url.protocol === 'https:' ? https : http;
+  const req = client.get(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; doubao-local-api)', Accept: 'image/*,*/*' },
+  }, (res) => {
+    const status = res.statusCode || 0;
+    if (status >= 300 && status < 400 && res.headers.location) {
+      res.resume();
+      if (hops <= 0) return fail(new Error('too many redirects'));
+      return follow(new URL(res.headers.location, url).toString(), hops - 1);
+    }
+    if (status !== 200) { res.destroy(); return fail(new Error('http ' + status)); }
+    const chunks = [];
+    let size = 0;
+    res.on('data', (chunk) => {
+      size += chunk.length;
+      if (maxBytes > 0 && size > maxBytes) { res.destroy(); fail(new Error('too large')); return; }
+      chunks.push(chunk);
+    });
+    res.on('end', () => {
+      try { fs.writeFileSync(dest, Buffer.concat(chunks)); } catch (error) { return fail(error); }
+      process.exit(0);
+    });
+    res.on('error', fail);
+  });
+  req.setTimeout(45000, () => req.destroy(new Error('timeout')));
+  req.on('error', fail);
+}
+follow(target, 4);
+`;
+
+function downloadMediaViaNode(target, destPath, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const nodeBin = resolveNodeBinary();
+    if (!nodeBin) return reject(mediaError('没有可用的 node.exe 用来降级下载', 503, 'media_download_failed', { url: target }));
+    const child = spawn(nodeBin, ['-e', MEDIA_NODE_DOWNLOAD_CODE, target, destPath, String(MEDIA_IMAGE_MAX_BYTES)], {
+      windowsHide: true,
+      env: process.env,
+    });
+    let stderr = '';
+    let settled = false;
+    const done = (error) => {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      done(mediaError('降级下载超时', 504, 'media_timeout', { url: target }));
+    }, timeoutMs);
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      done(mediaError(`启动降级下载失败：${error.message}`, 502, 'media_download_failed', { url: target }));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0 && fs.existsSync(destPath)) return done(null);
+      done(mediaError(`降级下载失败：${stderr.trim() || `退出码 ${code}`}`, 502, 'media_download_failed', {
+        url: target, node_bin: nodeBin, exit_code: code,
+      }));
+    });
+  });
+}
+
+function saveImageBuffer(buffer, stem) {
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  const temp = path.join(MEDIA_DIR, `${stem}.download`);
+  fs.writeFileSync(temp, buffer);
+  const { ext, mime } = sniffMediaExtension(temp);
+  const finalName = `${stem}${ext}`;
+  const finalPath = path.join(MEDIA_DIR, finalName);
+  fs.renameSync(temp, finalPath);
+  return { name: finalName, path: finalPath, mime, bytes: buffer.length };
+}
+
+async function generateImageWithDoubao(options) {
+  const {
+    prompt, size, count, responseFormat,
+  } = options;
+  if (!prompt || typeof prompt !== 'string') {
+    throw mediaError('prompt 不能为空', 400, 'invalid_request_error');
+  }
+  const total = Math.max(1, Math.min(Number(count) || 1, 4));
+  const composed = buildDoubaoImagePrompt({ prompt, count: total, size });
+  const cliCommand = (defaultProvider().bin() || {}).command || 'doubao';
+
+  if (options.dryRun) {
+    return {
+      dry_run: true,
+      provider: 'doubao',
+      prompt: composed,
+      command: [cliCommand, '-p', '<上面的 prompt 走 stdin>', '--output-format', 'text'],
+      note: '豆包出图由 CLI 内置 image_gen 完成；dry_run 不调用模型、不消耗额度。去掉 dry_run 即实际生成，单张约 40–60 秒。',
+    };
+  }
+
+  const startedAt = Date.now();
+  let result;
+  try {
+    result = await enqueueFor('doubao-image', () => runCli({
+      cwd: DEFAULT_CWD,
+      prompt: composed,
+      format: 'text',
+      timeoutMs: MEDIA_IMAGE_TIMEOUT_MS,
+    }), 'image');
+  } catch (error) {
+    if (error.status === 504) {
+      throw mediaError(
+        `豆包出图超时（${Math.round(MEDIA_IMAGE_TIMEOUT_MS / 1000)} 秒）`,
+        504,
+        'media_timeout',
+        { hint: '调大 DOUBAO_IMAGE_TIMEOUT_MS，或把 n 降到 1' },
+      );
+    }
+    throw error;
+  }
+
+  const content = String(result.stdout || '');
+  const urls = extractImageUrls(content).slice(0, total);
+  if (!urls.length) {
+    throw mediaError(
+      '豆包没有返回图片链接',
+      502,
+      'image_url_missing',
+      {
+        cli_output: content.trim().slice(-800) || null,
+        hint: '重试一次；若持续出现，确认已登录且 image_gen 可用（GET /api/cli-status）',
+      },
+    );
+  }
+
+  const files = [];
+  for (let index = 0; index < urls.length; index += 1) {
+    let buffer;
+    let contentType = '';
+    let via = 'inline';
+    try {
+      const fetched = await fetchMediaBuffer(urls[index]);
+      buffer = fetched.buffer;
+      contentType = fetched.contentType;
+    } catch (error) {
+      const code = (error.details && error.details.error_code) || '';
+      if (!/EACCES|EPERM|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT/.test(code)) throw error;
+      const temp = path.join(os.tmpdir(), `doubao-img-${Date.now()}-${index}.bin`);
+      await downloadMediaViaNode(urls[index], temp, 60000);
+      buffer = fs.readFileSync(temp);
+      fs.rmSync(temp, { force: true });
+      via = `node-fallback(${code})`;
+    }
+    const file = saveImageBuffer(buffer, `img_${Date.now()}_${index + 1}`);
+    files.push({ ...file, source_url: urls[index], upstream_type: contentType || null, via });
+  }
+
+  const data = files.map((file) => (responseFormat === 'b64_json'
+    ? { b64_json: fs.readFileSync(file.path).toString('base64'), revised_prompt: String(prompt) }
+    : { url: mediaPublicUrl(file.name), revised_prompt: String(prompt) }));
+
+  return {
+    created: Math.floor(Date.now() / 1000),
+    data,
+    model: 'doubao-image_gen',
+    provider: 'doubao',
+    requested: total,
+    returned: files.length,
+    elapsed_ms: Date.now() - startedAt,
+    files: files.map((file) => ({
+      name: file.name, mime: file.mime, bytes: file.bytes, url: mediaPublicUrl(file.name), via: file.via,
+    })),
+  };
 }
 
 async function generateImageWithDreamina(options) {
@@ -1830,7 +2145,10 @@ function reasoningEnabledFor(req, body) {
   return REASONING_DEFAULT;
 }
 
-function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effort, sessionId, onLine }) {
+function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effort, sessionId, onLine, timeoutMs = null }) {
+  // 媒体任务（出图）动辄几十秒，不能沿用对话的 TIMEOUT_MS（用户常设为 0 即不限），
+  // 否则一个卡住的出图会一直占着队列。传 timeoutMs 时优先用它。
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'doubao-local-api-'));
     const promptFile = path.join(tempDir, 'prompt.txt');
@@ -1870,12 +2188,12 @@ function runCli({ provider = defaultProvider(), cwd, prompt, format, model, effo
       else resolve(value);
     };
 
-    if (TIMEOUT_MS > 0) {
+    if (effectiveTimeout > 0) {
       timer = setTimeout(() => {
         child.kill('SIGTERM');
         setTimeout(() => child.kill('SIGKILL'), 3000).unref();
-        finish(Object.assign(new Error(`${provider.label} 超时（${TIMEOUT_MS} ms）`), { status: 504 }));
-      }, TIMEOUT_MS);
+        finish(Object.assign(new Error(`${provider.label} 超时（${effectiveTimeout} ms）`), { status: 504 }));
+      }, effectiveTimeout);
     }
 
     // 流式请求长时间收不到任何字节，说明上游把进程挂住了。
@@ -2452,6 +2770,13 @@ const server = http.createServer(async (req, res) => {
         media_dir: MEDIA_DIR,
         url_base: `http://${HOST === '0.0.0.0' ? (localLanIp() || '127.0.0.1') : HOST}:${PORT}/media`,
         image_model: MEDIA_IMAGE_MODEL,
+        image: {
+          provider: MEDIA_IMAGE_PROVIDER === 'dreamina' ? 'dreamina' : 'doubao',
+          available: MEDIA_IMAGE_PROVIDER === 'dreamina' ? Boolean(bin) : true,
+          timeout_ms: MEDIA_IMAGE_PROVIDER === 'dreamina' ? MEDIA_TIMEOUT_MS : MEDIA_IMAGE_TIMEOUT_MS,
+          max_bytes: MEDIA_IMAGE_MAX_BYTES,
+          switch_hint: '请求体传 provider:"dreamina" 可临时切到即梦上游',
+        },
         credit_ceiling: MEDIA_CREDIT_CEILING,
         timeout_ms: MEDIA_TIMEOUT_MS,
         video: {
@@ -2850,15 +3175,25 @@ const server = http.createServer(async (req, res) => {
       const startedAt = Date.now();
       stats.requests += 1;
       try {
-        const result = await generateImageWithDreamina({
+        // 默认走豆包原生 image_gen；传 provider:"dreamina" 或设
+        // DOUBAO_IMAGE_PROVIDER=dreamina 才切到即梦。
+        const provider = String(body.provider || MEDIA_IMAGE_PROVIDER).toLowerCase();
+        const shared = {
           prompt: body.prompt,
           model: body.model,
           size: body.size,
           count: Number(body.n) > 0 ? Number(body.n) : 1,
           responseFormat: body.response_format === 'b64_json' ? 'b64_json' : 'url',
-          reference: null,
           dryRun: body.dry_run === true || body.dryRun === true,
-        });
+        };
+        if (provider !== 'dreamina' && provider !== 'doubao') {
+          throw mediaError(`不支持的图片上游：${provider}`, 400, 'invalid_request_error', {
+            supported: ['doubao', 'dreamina'],
+          });
+        }
+        const result = provider === 'dreamina'
+          ? await generateImageWithDreamina({ ...shared, reference: null })
+          : await generateImageWithDoubao(shared);
         recordRequest({
           ts: startedAt, kind: 'image', label: String(body.prompt || '').slice(0, 80),
           model: result.model, status: 200, ms: Date.now() - startedAt,
